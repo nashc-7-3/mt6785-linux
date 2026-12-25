@@ -37,8 +37,11 @@
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_wakeup.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
@@ -113,9 +116,13 @@ void ccci_set_state(struct ccci_md *md, enum ccci_state state)
 		return;
 	if (md->state == MD_STATE_READY)
 		ccci_ports_online(md, false);
-	md->state = state;
+	WRITE_ONCE(md->state, state);
+	if (state == MD_STATE_BOOTING || state == MD_STATE_OFF ||
+	    state == MD_STATE_EXCEPTION)
+		ccci_ports_reset(md);
 	if (state == MD_STATE_READY)
 		ccci_ports_online(md, true);
+	ccci_mdx_notify(md, state, state_names[state]);
 	dev_info(md->dev, "state %s\n", state_names[state]);
 	sysfs_notify(&md->dev->kobj, NULL, "state");
 }
@@ -242,10 +249,28 @@ static void md_pm_get(struct ccci_md *md)
 
 static void md_pm_put(struct ccci_md *md)
 {
+	int ret;
+
 	if (!md->pm_held)
 		return;
 	md->pm_held = false;
-	pm_runtime_put_sync(md->dev);
+	if (!READ_ONCE(md->stopping)) {
+		pm_runtime_put_sync(md->dev);
+		return;
+	}
+
+	ret = pm_runtime_put_sync_suspend(md->dev);
+	dev_info(md->dev, "stop: runtime suspend result %d, usage %d\n",
+		 ret, atomic_read(&md->dev->power.usage_count));
+}
+
+/* Balance the probe reference if a later resource lookup fails or defers. */
+static void md_pm_cleanup(void *data)
+{
+	struct ccci_md *md = data;
+
+	if (md->pm_held)
+		pm_runtime_put_noidle(md->dev);
 }
 
 /*
@@ -264,7 +289,7 @@ static void md_wdt_irq(struct ccci_md *md, bool on)
 		enable_irq(md->irq_wdt);
 		dev_info(md->dev, "wdt: the modem's watchdog interrupt is enabled\n");
 	} else {
-		disable_irq_nosync(md->irq_wdt);
+		disable_irq(md->irq_wdt);
 		dev_info(md->dev, "wdt: the modem's watchdog interrupt is disabled, as the vendor's pre-stop does (md_cd_pre_stop(), modem_sys1.c:496)\n");
 	}
 }
@@ -1448,6 +1473,8 @@ static int md_boot(struct ccci_md *md)
 	ccci_set_state(md, MD_STATE_BOOTING);
 	reinit_completion(&md->hs1);
 	reinit_completion(&md->hs2);
+	if (READ_ONCE(md->stopping))
+		return -ESHUTDOWN;
 	md->pending = 0;
 	md->ex_channels = 0;
 	md->ee_printed = false;
@@ -1755,6 +1782,7 @@ static int md_boot(struct ccci_md *md)
 		md->first_boot = false;
 		enable_irq(md->irq_ccif);
 		enable_irq(md->irq_ccif_exp);
+		md->ccif_irqs_on = true;
 		md_wdt_irq(md, true);
 		ccci_send_runtime_data(md, &hs1_query);
 		ccci_set_state(md, MD_STATE_HS1);
@@ -1842,6 +1870,7 @@ static int md_boot(struct ccci_md *md)
 	md->first_boot = false;
 	enable_irq(md->irq_ccif);
 	enable_irq(md->irq_ccif_exp);
+	md->ccif_irqs_on = true;
 	md_wdt_irq(md, true);
 	ccci_set_state(md, MD_STATE_HS1);
 	dev_info(md->dev, "MD released, waiting for the first handshake\n");
@@ -1857,6 +1886,8 @@ static int md_boot(struct ccci_md *md)
 
 		if (wait_for_completion_timeout(&md->hs1, HZ))
 			goto hs1_got;
+		if (READ_ONCE(md->stopping))
+			return 0;
 		if (md->pll)
 			md_boot_stage(md, &s0, &s1);
 		dev_info(md->dev,
@@ -1884,6 +1915,8 @@ static int md_boot(struct ccci_md *md)
 	}
 hs1_got:
 hs1_done:
+	if (READ_ONCE(md->stopping))
+		return 0;
 	if (limit < 3) {
 		dev_info(md->dev, "stop_after m2: the modem stays at the first handshake\n");
 		return 0;
@@ -1891,7 +1924,7 @@ hs1_done:
 	/* HS2 comes after the modem has read its NVRAM through the file service */
 	deadline = jiffies + HS2_TIMEOUT;
 	while (!wait_for_completion_timeout(&md->hs2, HZ)) {
-		if (md->state == MD_STATE_EXCEPTION)
+		if (READ_ONCE(md->stopping) || md->state == MD_STATE_EXCEPTION)
 			return 0;
 		if (time_before(deadline, READ_ONCE(md->last_fs) + 10 * HZ))
 			deadline = READ_ONCE(md->last_fs) + 10 * HZ;
@@ -1918,7 +1951,8 @@ static void boot_work(struct work_struct *work)
 	struct ccci_md *md = container_of(work, struct ccci_md, boot_work);
 
 	mutex_lock(&md->lock);
-	md_boot(md);
+	if (!READ_ONCE(md->stopping))
+		md_boot(md);
 	mutex_unlock(&md->lock);
 }
 
@@ -1999,6 +2033,10 @@ static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 
 	if (ret)
 		return ret;
+	if (READ_ONCE(md->stopping))
+		return -ESHUTDOWN;
+	if (!md->ports)
+		return -ENODEV;
 	if (on)
 		queue_work(system_long_wq, &md->boot_work);
 	return count;
@@ -2054,6 +2092,20 @@ static int md_request_irqs(struct ccci_md *md)
 					 md);
 }
 
+/* device_shutdown() pins runtime PM before calling .shutdown, which can
+ * prevent our last put from powering off MD1. Stop in the blocking notifier
+ * while runtime suspend and the PMIC are still available.
+ */
+static int rosemary_ccci_reboot(struct notifier_block *nb, unsigned long action,
+				void *data)
+{
+	struct ccci_md *md = container_of(nb, struct ccci_md, reboot_nb);
+
+	dev_info(md->dev, "shutdown: early modem stop (action %lu)\n", action);
+	ccci_md_stop(md);
+	return NOTIFY_DONE;
+}
+
 static int rosemary_ccci_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2067,10 +2119,14 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 	md->dev = dev;
 	md->first_boot = true;
 	mutex_init(&md->lock);
+	mutex_init(&md->stop_lock);
 	init_completion(&md->hs1);
 	init_completion(&md->hs2);
 	for (i = 0; i < CCIF_QUEUES; i++)
 		spin_lock_init(&md->tx_lock[i]);
+	spin_lock_init(&md->mdx_lock);
+	INIT_LIST_HEAD(&md->mdx_clients);
+	md->md_type = 6;
 	INIT_WORK(&md->rx_work, ccci_rx_work);
 	INIT_WORK(&md->boot_work, boot_work);
 	platform_set_drvdata(pdev, md);
@@ -2087,6 +2143,9 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot power the md domain\n");
 	md->pm_held = true;
+	ret = devm_add_action_or_reset(dev, md_pm_cleanup, md);
+	if (ret)
+		return ret;
 	md_domain_trace(md, "probe after get");
 	md_loader_state(md, "probe");
 	regmap_read(md->spm_map, SPM_PWR_STATUS, &status);
@@ -2203,12 +2262,22 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 		dev_warn(dev, "no packet data path: %d\n", ret);
 
 	/*
+	 * Keep MD1 MTCMOS powered across s2idle while the modem is live so
+	 * suspend does not reset MD1 underneath active CCIF/DPMAIF rings.
+	 */
+	device_init_wakeup(dev, true);
+
+	/*
 	 * The read-only dumps: /sys/kernel/debug/rosemary_ccci/state and .../regions.
 	 * The modem on this port never parks, and the four clamp variants that tried
 	 * to explain it produced the same refusal, so what is left is reading the
 	 * state the vendor reads when its modem misbehaves (mt6785/ap_md_reg_dump.c).
 	 */
 	rosemary_ccci_debugfs_add(md);
+	md->reboot_nb.notifier_call = rosemary_ccci_reboot;
+	ret = devm_register_reboot_notifier(dev, &md->reboot_nb);
+	if (ret)
+		dev_warn(dev, "early modem stop registration failed: %d\n", ret);
 
 	/*
 	 * Start the modem from here, as stock does: in the shipping kernel the FSM's start
@@ -2245,6 +2314,46 @@ MODULE_DEVICE_TABLE(of, rosemary_ccci_of_match);
  */
 void ccci_md_stop(struct ccci_md *md)
 {
+	unsigned long flags;
+	u32 status, status2;
+	bool active;
+	int i;
+
+	/* boot_work may hold md->lock while it waits for a handshake. */
+	mutex_lock(&md->stop_lock);
+	if (md->stopping)
+		goto out;
+
+	/* Do not gate registers underneath HS1/HS2, RX, or a packet in flight.
+	 * disable_work_sync also rejects a late sysfs boot request. Only the
+	 * terminal shutdown and remove paths call this function.
+	 */
+	WRITE_ONCE(md->stopping, true);
+	ccci_ports_reset(md);
+	complete_all(&md->hs1);
+	complete_all(&md->hs2);
+	disable_work_sync(&md->boot_work);
+	/* M0 or a recovery boot without loader tags initialized only PM. */
+	if (!md->ports) {
+		dev_info(md->dev, "stop: no modem channels initialized\n");
+		md_pm_put(md);
+		goto out;
+	}
+	md_wdt_irq(md, false);
+	if (md->ccif_irqs_on) {
+		disable_irq(md->irq_ccif);
+		disable_irq(md->irq_ccif_exp);
+		md->ccif_irqs_on = false;
+	}
+	disable_work_sync(&md->rx_work);
+	for (i = 0; i < CCIF_QUEUES; i++) {
+		spin_lock_irqsave(&md->tx_lock[i], flags);
+		spin_unlock_irqrestore(&md->tx_lock[i], flags);
+	}
+	ccci_dpmaif_stop(md);
+	device_wakeup_disable(md->dev);
+	dev_info(md->dev, "stop: modem queues drained before clock gating\n");
+
 	/*
 	 * The one put that gives the driver's reference back. The rails and the clock
 	 * request follow, in the vendor's order (md_cd_power_off(),
@@ -2254,8 +2363,6 @@ void ccci_md_stop(struct ccci_md *md)
 	 * every boot ("MD1 MTCMOS power on done!" in our own LK log). Whether the gate
 	 * really moved is printed, because it is the one fact the next boot depends on.
 	 */
-	/* the vendor's pre-stop, first thing (md_cd_pre_stop(), modem_sys1.c:496) */
-	md_wdt_irq(md, false);
 	/* and its state at the power-off: no hif clocks, no AP source request (plan §2j) */
 	md_clks(md, false);
 	dev_info(md->dev,
@@ -2271,13 +2378,16 @@ void ccci_md_stop(struct ccci_md *md)
 		md_pm_put(md);
 		md->clamp_wait_ms = ktime_ms_delta(ktime_get(), t0);
 	}
+	/* Require both hardware acknowledgements before removing power. */
+	status = readl(md->spm + SPM_PWR_STATUS);
+	status2 = readl(md->spm + SPM_PWR_STATUS_2ND);
+	active = (status | status2) & BIT(0);
 	dev_info(md->dev,
-		 "stop 1/3 gate: the md domain is %s (PWR_STATUS %#x), waited %u ms, PROTECT_STA1 %#x (bit 7 %u)\n",
-		 md_domain_is_on(md) ? "STILL ON" : "off",
-		 readl(md->spm + SPM_PWR_STATUS), md->clamp_wait_ms,
+		 "stop 1/3 gate: the md domain is %s (PWR_STATUS %#x/%#x), waited %u ms, PROTECT_STA1 %#x (bit 7 %u)\n",
+		 active ? "STILL ON" : "off", status, status2, md->clamp_wait_ms,
 		 md->infra ? readl(md->infra + INFRA_TOPAXI_PROTECT_STA1) : 0,
 		 md->infra ? (u32)!!(readl(md->infra + INFRA_TOPAXI_PROTECT_STA1) & BIT(7)) : 0);
-	if (md_domain_is_on(md)) {
+	if (active) {
 		/*
 		 * The clamp is the step that can refuse, and the vendor's order has
 		 * nothing after it that makes sense without it: cutting the rails under a
@@ -2295,9 +2405,10 @@ void ccci_md_stop(struct ccci_md *md)
 		md_rails_cut(md);
 		dev_info(md->dev, "stop 3/3 supplies: vmodem and vsram_md cut, so the loader starts a fresh modem on the next boot\n");
 	}
-	ccci_dpmaif_stop(md);
-	md_clks(md, false);
 	ccci_set_state(md, MD_STATE_OFF);
+	dev_info(md->dev, "shutdown: modem stop complete\n");
+out:
+	mutex_unlock(&md->stop_lock);
 }
 
 /**
@@ -2327,7 +2438,8 @@ static void rosemary_ccci_shutdown(struct platform_device *pdev)
 
 	if (!md)
 		return;
-	dev_info(md->dev, "shutdown: powering the modem off for the next kernel\n");
+	if (!READ_ONCE(md->stopping))
+		dev_info(md->dev, "shutdown: platform modem stop fallback\n");
 	ccci_md_stop(md);
 }
 
@@ -2352,6 +2464,47 @@ static void rosemary_ccci_remove(struct platform_device *pdev)
 	ccci_ports_exit(md);
 }
 
+static int rosemary_ccci_suspend(struct device *dev)
+{
+	struct ccci_md *md = dev_get_drvdata(dev);
+
+	if (!md || !device_may_wakeup(dev) || READ_ONCE(md->stopping))
+		return 0;
+
+	if (md->ccif_irqs_on && !md->wake_ccif_on) {
+		if (!enable_irq_wake(md->irq_ccif) &&
+		    !enable_irq_wake(md->irq_ccif_exp))
+			md->wake_ccif_on = true;
+	}
+	if (md->wdt_irq_on && !md->wake_wdt_on) {
+		if (!enable_irq_wake(md->irq_wdt))
+			md->wake_wdt_on = true;
+	}
+	return 0;
+}
+
+static int rosemary_ccci_resume(struct device *dev)
+{
+	struct ccci_md *md = dev_get_drvdata(dev);
+
+	if (!md)
+		return 0;
+
+	if (md->wake_wdt_on) {
+		disable_irq_wake(md->irq_wdt);
+		md->wake_wdt_on = false;
+	}
+	if (md->wake_ccif_on) {
+		disable_irq_wake(md->irq_ccif_exp);
+		disable_irq_wake(md->irq_ccif);
+		md->wake_ccif_on = false;
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(rosemary_ccci_pm_ops, rosemary_ccci_suspend,
+				rosemary_ccci_resume);
+
 static struct platform_driver rosemary_ccci_driver = {
 	.probe = rosemary_ccci_probe,
 	.remove = rosemary_ccci_remove,
@@ -2360,6 +2513,7 @@ static struct platform_driver rosemary_ccci_driver = {
 		.name = "rosemary-ccci",
 		.dev_groups = ccci_groups,
 		.of_match_table = rosemary_ccci_of_match,
+		.pm = pm_sleep_ptr(&rosemary_ccci_pm_ops),
 	},
 };
 module_platform_driver(rosemary_ccci_driver);

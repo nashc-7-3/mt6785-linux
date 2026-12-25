@@ -227,13 +227,20 @@ void ccci_ccif_reset(struct ccci_md *md)
 	memset(md->seq, 0, sizeof(md->seq));
 }
 
-/* ring one channel; never re-ring one the modem has not taken yet */
+/* ring one channel; wait briefly for any prior ACK before giving up */
 void ccci_ccif_send_ch(struct ccci_md *md, unsigned int ch)
 {
-	if (readl(md->ccif_ap + APCCIF_BUSY) & BIT(ch))
-		return;
-	writel(BIT(ch), md->ccif_ap + APCCIF_BUSY);
-	writel(ch, md->ccif_ap + APCCIF_TCHNUM);
+	unsigned int tries;
+
+	for (tries = 0; tries < 2000; tries++) {
+		if (!(readl(md->ccif_ap + APCCIF_BUSY) & BIT(ch))) {
+			writel(BIT(ch), md->ccif_ap + APCCIF_BUSY);
+			writel(ch, md->ccif_ap + APCCIF_TCHNUM);
+			return;
+		}
+		udelay(1);
+	}
+	dev_warn_ratelimited(md->dev, "ccif ch %u busy >2ms\n", ch);
 }
 
 /**
@@ -260,6 +267,10 @@ int ccci_send_raw(struct ccci_md *md, int txq, void *pkt, size_t len)
 	if (!rb || !rb->tx.length)
 		return -EINVAL;
 	spin_lock_irqsave(&md->tx_lock[txq], flags);
+	if (READ_ONCE(md->stopping)) {
+		spin_unlock_irqrestore(&md->tx_lock[txq], flags);
+		return -ESHUTDOWN;
+	}
 	rlen = rb->tx.length;
 	rd = READ_ONCE(rb->tx.read);
 	wr = rb->tx.write;
@@ -401,7 +412,7 @@ void ccci_rx_work(struct work_struct *work)
 		}
 		if (i == CCIF_CH_CCB_WAKEUP)
 			continue;
-		for (;;) {
+		while (!READ_ONCE(md->stopping)) {
 			void *pkt;
 
 			n = ring_read_pkt(md, i, &pkt);

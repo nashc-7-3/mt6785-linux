@@ -35,6 +35,7 @@
  */
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/if_arp.h>
 #include <linux/io.h>
@@ -47,22 +48,12 @@
 #include <linux/netdevice.h>
 #include <linux/platform_device.h>
 #include <linux/rtnetlink.h>
-#include <linux/wwan.h>
+#include <linux/sockios.h>
 
 #include "rosemary_ccci.h"
 
-/* AO group: uplink at +0, downlink at +0x400 (dpmaif_reg.h:63-77) */
-#define AO_UL_CH_STA(q)		(0x000 + 4 * (q))	/* [31:16] read, words */
-#define AO_UL_CHNL_ARB0		0x01c
-#define AO_UL_CHNL_CON0(q)	(0x020 + 0x10 * (q))
-#define AO_UL_CHNL_CON1(q)	(0x024 + 0x10 * (q))
-#define AO_UL_AP_L2TIMR0	0x080
-#define AO_UL_AP_L2TIMCR0	0x084
-#define AO_UL_AP_L2TIMSR0	0x088
-#define AO_UL_APDL_L2TIMR0	0x090
-#define AO_UL_APDL_L2TIMCR0	0x094
-#define AO_UL_APDL_L2TIMSR0	0x098
-#define AO_UL_IP_BUSY_MASK	0x09c
+/* AO group: uplink at +0, downlink at +0x400 */
+#define AO_UL_CH_WIDX(q)	(0x060 + 4 * (q))	/* [15:0] rd/wr idx */
 #define AO_DL_PKTINFO_CON0	0x400
 #define AO_DL_PKTINFO_CON1	0x404
 #define AO_DL_PKTINFO_CON2	0x408
@@ -70,12 +61,13 @@
 #define AO_DL_PIT_STA0		0x420
 #define AO_DL_PIT_STA1		0x424
 #define AO_DL_PIT_STA2		0x428	/* [31:16] read, [15:0] write */
-#define AO_MISC_CFG1		0x804
-#define AO_REMAP_DOMAIN		0x820
-#define AO_REMAP_CACHE		0x824
-#define AO_REMAP_BANK(i)	(0x830 + 4 * (i))
+#define AO_DL_FRG_CON		0x430
 
 /* PD group: uplink at +0, downlink at +0x100, AP misc at +0x400 */
+#define PD_UL_CHNL_ARB0		0x010
+#define PD_UL_CHNL_CON0(q)	(0x020 + 0x10 * (q))
+#define PD_UL_CHNL_CON1(q)	(0x024 + 0x10 * (q))
+#define PD_UL_CH_STA(q)		(0x060 + 4 * (q))	/* [15:0] read, words */
 #define PD_UL_ADD_DESC_CH(q)	(0x0b0 + 4 * (q))
 #define PD_DL_BAT_INIT		0x100
 #define PD_DL_BAT_ADD		0x104
@@ -85,50 +77,58 @@
 #define PD_DL_PIT_ADD		0x124
 #define PD_DL_PIT_INIT_CON0	0x128
 #define PD_DL_PIT_INIT_CON1	0x12c
-#define PD_DL_PIT_INIT_CON2	0x130
-#define PD_DL_DBG_STA1		0x1b4
-#define PD_DL_DBG_STA7		0x1cc
-#define PD_DL_FIFO_STA		0x358
-#define PD_WDMA_WR_CMD_CON0	0x300
-#define PD_WDMA_WR_CHNL_CON3	0x314
+#define PD_DL_PIT_EN		0x134
 #define PD_AP_UL_L2TISAR0	0x400
+#define PD_AP_UL_L2TIMR0	0x404
+#define PD_AP_UL_L2TIMCR0	0x408
+#define PD_AP_UL_L2TIMSR0	0x40c
 #define PD_AP_DL_L2TISAR0	0x450
+#define PD_AP_DL_L2TIMR0	0x454
+#define PD_AP_DL_L2TIMCR0	0x458
+#define PD_AP_DL_L2TIMSR0	0x45c
 #define PD_AP_IP_BUSY		0x460
-#define PD_AP_CG_EN		0x468
+#define PD_AP_IP_BUSY_MASK	0x464
 
-#define INFRA_PROT_DPMAIF	BIT(10)		/* infracfg_ao_mem + 0 */
+#define INFRA_TOPAXI_PROTECTEN_1_SET	0x2a8
+#define INFRA_DPMAIF_CFG		0xc00
+#define INFRA_DPMAIF_PROT_BIT		BIT(4)
 
 #define HW_BUSY			BIT(31)
 #define INIT_ALLSET		BIT(0)
+#define BAT_FRG_SEL		BIT(16)
 
 #define UL_INT_DONE(q)		BIT(q)
 #define UL_INT_LEN_ERR		GENMASK(24, 20)
 #define DL_INT_DONE		BIT(0)
-#define UL_INT_EN		(GENMASK(4, 0) | GENMASK(24, 10))
+#define UL_INT_EN		0x000ffe0fU
 #define DL_INT_EN		(BIT(0) | BIT(1) | BIT(6))
 
 /*
- * Sizing, identical to the MT6295 vendor code (hif/dpmaif_drv.h and the
- * cezanne port's values, which the study cross-checked for this generation).
+ * MT6785 sizing from the stock kernel's dpmaif_hif driver (BAT 1024, PIT 2048,
+ * DRB 2048, normal RX buffer 1664 bytes, FRG buffer 1920 bytes).
  */
-#define BAT_ENTRIES		8192
-#define PIT_ENTRIES		(2 * BAT_ENTRIES)
+#define BAT_ENTRIES		1024
+#define PIT_ENTRIES		2048
 #define DRB_ENTRIES		2048
-#define RX_BUFS			1024
-#define RX_BUF_SIZE		3584
+#define RX_BUFS			(BAT_ENTRIES - 1)
+#define RX_BUF_SIZE		1664
+#define FRG_BUF_SIZE		1920
 #define DL_MTU			(3 * 1024 + 8)
 #define LINK_MTU_MAX		3000
-#define PIT_CHK_NUM		124
-#define BAT_CHK_NUM		62
+#define PIT_CHK_NUM		6
+#define BAT_CHK_NUM		3
+#define FRG_CHK_NUM		3
 #define RB_PIT_CHK_NUM		64
 #define NUM_LINKS		22	/* ccmni0..20 plus ccmni-lan */
 #define HW_TIMEOUT_US		20000
 
-/* PIT: 4 words, bit 0 of word 0 tells a message PIT from a payload PIT */
+/* PIT: 3 words (12 bytes), bit 0 of word 0 tells a message PIT from payload */
 struct dpmaif_pit {
-	__le32 w[4];
+	__le32 w[3];
 };
 #define PIT_MSG			BIT(0)
+#define PIT_CONT		BIT(1)
+#define PIT_FRG			BIT(2)
 #define PIT_BID			GENMASK(15, 3)
 #define PIT_LEN			GENMASK(31, 16)
 #define PIT_MSG_CSUM		GENMASK(3, 2)
@@ -137,6 +137,15 @@ struct dpmaif_pit {
 
 struct dpmaif_bat {
 	__le32 addr, addr_ext;
+};
+
+struct dpmaif_rx_ring {
+	struct dpmaif_bat *bat;
+	dma_addr_t bat_dma;
+	struct sk_buff **skb;
+	dma_addr_t *skb_dma;
+	u32 wr, rel;
+	u32 buf_size;
 };
 
 struct dpmaif_drb {
@@ -154,7 +163,6 @@ struct ccci_dpmaif {
 	void __iomem *ao;		/* AO group: UL and DL */
 	void __iomem *pd;		/* PD group: UL, DL and AP misc */
 	void __iomem *md_misc;		/* the modem's own view */
-	void __iomem *infra_mem;	/* infracfg_ao_mem, one protection bit */
 	struct clk_bulk_data *clks;
 	int num_clks;
 	int irq;
@@ -167,11 +175,9 @@ struct ccci_dpmaif {
 	struct dpmaif_pit *pit;
 	dma_addr_t pit_dma;
 	u32 pit_rd;
-	struct dpmaif_bat *bat;
-	dma_addr_t bat_dma;
-	u32 bat_wr, bat_rel;
-	struct sk_buff **bat_skb;
-	dma_addr_t *bat_skb_dma;
+	struct dpmaif_rx_ring rx_bat;
+	struct dpmaif_rx_ring rx_frg;
+	struct sk_buff *rx_skb;
 	u8 rx_ch, rx_csum;
 	bool rx_drop;
 
@@ -233,74 +239,91 @@ static void clear_ip_busy(struct ccci_dpmaif *dp)
 
 static void dl_irq_mask(struct ccci_dpmaif *dp, bool mask)
 {
-	writel(DL_INT_DONE, dp->ao + (mask ? AO_UL_APDL_L2TIMSR0 :
-					   AO_UL_APDL_L2TIMCR0));
-	rmw(dp->ao + AO_DL_RDY_CHK_THRES, mask ? 0 : DL_INT_DONE,
+	writel(DL_INT_DONE, dp->pd + (mask ? PD_AP_DL_L2TIMSR0 :
+					   PD_AP_DL_L2TIMCR0));
+	rmw(dp->ao + AO_DL_RDY_CHK_THRES, DL_INT_DONE,
 	    mask ? DL_INT_DONE : 0);
 }
 
 static void ul_irq_mask(struct ccci_dpmaif *dp, bool mask)
 {
-	writel(UL_INT_DONE(0), dp->ao + (mask ? AO_UL_AP_L2TIMSR0 :
-						AO_UL_AP_L2TIMCR0));
+	writel(UL_INT_DONE(0), dp->pd + (mask ? PD_AP_UL_L2TIMSR0 :
+						PD_AP_UL_L2TIMCR0));
 }
 
 /* ---- downlink ---------------------------------------------------------- */
 
-static int rx_buf_lend(struct ccci_dpmaif *dp, gfp_t gfp)
+static int rx_ring_lend(struct ccci_dpmaif *dp, struct dpmaif_rx_ring *ring,
+			gfp_t gfp)
 {
-	u32 i = dp->bat_wr;
+	u32 i = ring->wr;
 	struct sk_buff *skb;
 	dma_addr_t addr;
 
-	skb = __dev_alloc_skb(RX_BUF_SIZE, gfp);
+	skb = __dev_alloc_skb(ring->buf_size, gfp);
 	if (!skb)
 		return -ENOMEM;
-	addr = dma_map_single(dp->dev, skb->data, RX_BUF_SIZE, DMA_FROM_DEVICE);
+	addr = dma_map_single(dp->dev, skb->data, ring->buf_size,
+			      DMA_FROM_DEVICE);
 	if (dma_mapping_error(dp->dev, addr)) {
 		dev_kfree_skb_any(skb);
 		return -ENOMEM;
 	}
-	dp->bat[i].addr = cpu_to_le32(lower_32_bits(addr));
-	dp->bat[i].addr_ext = cpu_to_le32(upper_32_bits(addr) & 0xff);
-	dp->bat_skb[i] = skb;
-	dp->bat_skb_dma[i] = addr;
-	dp->bat_wr = ring_next(i, BAT_ENTRIES);
+	ring->bat[i].addr = cpu_to_le32(lower_32_bits(addr));
+	ring->bat[i].addr_ext = cpu_to_le32(upper_32_bits(addr) & 0xff);
+	ring->skb[i] = skb;
+	ring->skb_dma[i] = addr;
+	ring->wr = ring_next(i, BAT_ENTRIES);
 	return 0;
 }
 
-static u32 rx_refill(struct ccci_dpmaif *dp)
+static u32 rx_ring_refill(struct ccci_dpmaif *dp, struct dpmaif_rx_ring *ring)
 {
 	u32 n = 0;
 
-	while (dp->bat_rel != dp->bat_wr && !dp->bat_skb[dp->bat_rel]) {
-		if (rx_buf_lend(dp, GFP_ATOMIC))
+	while (ring->rel != ring->wr && !ring->skb[ring->rel]) {
+		if (rx_ring_lend(dp, ring, GFP_ATOMIC))
 			break;
-		dp->bat_rel = ring_next(dp->bat_rel, BAT_ENTRIES);
+		ring->rel = ring_next(ring->rel, BAT_ENTRIES);
 		n++;
 	}
 	return n;
 }
 
-static void rx_free_bufs(struct ccci_dpmaif *dp)
+static void rx_ring_free(struct ccci_dpmaif *dp, struct dpmaif_rx_ring *ring)
 {
 	u32 i;
 
+	if (!ring->skb)
+		return;
 	for (i = 0; i < BAT_ENTRIES; i++) {
-		if (!dp->bat_skb[i])
+		if (!ring->skb[i])
 			continue;
-		dma_unmap_single(dp->dev, dp->bat_skb_dma[i], RX_BUF_SIZE,
+		dma_unmap_single(dp->dev, ring->skb_dma[i], ring->buf_size,
 				 DMA_FROM_DEVICE);
-		dev_kfree_skb_any(dp->bat_skb[i]);
-		dp->bat_skb[i] = NULL;
+		dev_kfree_skb_any(ring->skb[i]);
+		ring->skb[i] = NULL;
 	}
 }
 
-/* return consumed PITs and refilled BAT slots to the hardware */
+static void rx_free_bufs(struct ccci_dpmaif *dp)
+{
+	if (dp->rx_skb) {
+		dev_kfree_skb_any(dp->rx_skb);
+		dp->rx_skb = NULL;
+	}
+	rx_ring_free(dp, &dp->rx_bat);
+	rx_ring_free(dp, &dp->rx_frg);
+}
+
+/* return consumed PITs and refilled BAT/FRG slots to the hardware */
 static void rx_notify(struct ccci_dpmaif *dp, u32 pits)
 {
-	u32 bats = rx_refill(dp);
+	u32 bats = rx_ring_refill(dp, &dp->rx_bat);
+	u32 frgs = rx_ring_refill(dp, &dp->rx_frg);
 
+	if (frgs && hw_write(dp->pd + PD_DL_BAT_ADD, BAT_FRG_SEL | frgs, false))
+		dev_err_ratelimited(dp->dev, "FRG BAT add timeout\n");
 	if (bats && hw_write(dp->pd + PD_DL_BAT_ADD, bats, false))
 		dev_err_ratelimited(dp->dev, "BAT add timeout\n");
 	if (pits && hw_write(dp->pd + PD_DL_PIT_ADD, pits, true))
@@ -344,35 +367,66 @@ static void rx_deliver(struct ccci_dpmaif *dp, struct sk_buff *skb)
 	rcu_read_unlock();
 }
 
-static void rx_payload(struct ccci_dpmaif *dp, const struct dpmaif_pit *pit)
+static int rx_payload(struct ccci_dpmaif *dp, const struct dpmaif_pit *pit)
 {
 	u32 w0 = le32_to_cpu(pit->w[0]), bid = FIELD_GET(PIT_BID, w0);
 	u32 len = FIELD_GET(PIT_LEN, w0);
-	u64 addr = (u64)le32_to_cpu(pit->w[2]) << 32 | le32_to_cpu(pit->w[1]);
+	u64 addr = (u64)(le32_to_cpu(pit->w[2]) & 0xff) << 32 |
+		   le32_to_cpu(pit->w[1]);
+	struct dpmaif_rx_ring *ring = (w0 & PIT_FRG) ? &dp->rx_frg : &dp->rx_bat;
 	struct sk_buff *skb;
 	u64 off;
 
-	if (bid >= BAT_ENTRIES || !dp->bat_skb[bid]) {
-		dev_err_ratelimited(dp->dev, "PIT %u: bad buffer %u\n",
-				    dp->pit_rd, bid);
-		return;
+	if (bid >= BAT_ENTRIES || !ring->skb[bid]) {
+		dev_err_ratelimited(dp->dev, "PIT %u: bad %s buffer %u\n",
+				    dp->pit_rd, (w0 & PIT_FRG) ? "FRG" : "BAT",
+				    bid);
+		if (dp->rx_skb) {
+			dev_kfree_skb_any(dp->rx_skb);
+			dp->rx_skb = NULL;
+		}
+		return 0;
 	}
-	skb = dp->bat_skb[bid];
-	dp->bat_skb[bid] = NULL;
-	dma_unmap_single(dp->dev, dp->bat_skb_dma[bid], RX_BUF_SIZE,
+	skb = ring->skb[bid];
+	ring->skb[bid] = NULL;
+	dma_unmap_single(dp->dev, ring->skb_dma[bid], ring->buf_size,
 			 DMA_FROM_DEVICE);
-	off = addr - dp->bat_skb_dma[bid];
-	if (off + len > RX_BUF_SIZE || dp->rx_drop) {
+	off = addr - ring->skb_dma[bid];
+	if (off + len > ring->buf_size || dp->rx_drop) {
 		if (!dp->rx_drop)
 			dev_err_ratelimited(dp->dev,
 					    "PIT %u: %#x len %u off %llu dropped\n",
 					    dp->pit_rd, w0, len, off);
 		dev_kfree_skb_any(skb);
-		return;
+		if (dp->rx_skb) {
+			dev_kfree_skb_any(dp->rx_skb);
+			dp->rx_skb = NULL;
+		}
+		return 0;
 	}
-	skb_reserve(skb, off);
-	skb_put(skb, len);
-	rx_deliver(dp, skb);
+	if (!dp->rx_skb) {
+		skb_reserve(skb, off);
+		skb_put(skb, len);
+		dp->rx_skb = skb;
+	} else {
+		if (skb_tailroom(dp->rx_skb) < len &&
+		    pskb_expand_head(dp->rx_skb, 0,
+				     len - skb_tailroom(dp->rx_skb),
+				     GFP_ATOMIC)) {
+			dev_kfree_skb_any(skb);
+			dev_kfree_skb_any(dp->rx_skb);
+			dp->rx_skb = NULL;
+			return 0;
+		}
+		skb_put_data(dp->rx_skb, skb->data + off, len);
+		dev_consume_skb_any(skb);
+	}
+	if (!(w0 & PIT_CONT)) {
+		rx_deliver(dp, dp->rx_skb);
+		dp->rx_skb = NULL;
+		return 1;
+	}
+	return 0;
 }
 
 static int rx_poll(struct ccci_dpmaif *dp, int budget)
@@ -387,12 +441,15 @@ static int rx_poll(struct ccci_dpmaif *dp, int budget)
 		u32 w0 = le32_to_cpu(READ_ONCE(pit->w[0]));
 
 		if (w0 & PIT_MSG) {
+			if (dp->rx_skb) {
+				dev_kfree_skb_any(dp->rx_skb);
+				dp->rx_skb = NULL;
+			}
 			dp->rx_ch = FIELD_GET(PIT_MSG_CH, w0);
 			dp->rx_csum = FIELD_GET(PIT_MSG_CSUM, w0);
 			dp->rx_drop = w0 & PIT_MSG_DROP;
 		} else {
-			rx_payload(dp, pit);
-			done++;
+			done += rx_payload(dp, pit);
 		}
 		dp->pit_rd = ring_next(dp->pit_rd, PIT_ENTRIES);
 		if (++pits == 128) {
@@ -408,7 +465,7 @@ static int rx_poll(struct ccci_dpmaif *dp, int budget)
 
 static void tx_release(struct ccci_dpmaif *dp)
 {
-	u32 rd = (readl(dp->ao + AO_UL_CH_STA(0)) >> 16) / 2;
+	u32 rd = (readl(dp->pd + PD_UL_CH_STA(0)) & 0xffff) / 2;
 
 	if (rd >= DRB_ENTRIES)
 		return;
@@ -457,7 +514,7 @@ static void tx_free_all(struct ccci_dpmaif *dp)
 
 static netdev_tx_t link_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
-	struct dpmaif_link *l = wwan_netdev_drvpriv(ndev);
+	struct dpmaif_link *l = netdev_priv(ndev);
 	struct ccci_dpmaif *dp = l->dp;
 	u32 i, j, len;
 	dma_addr_t addr;
@@ -510,9 +567,9 @@ static irqreturn_t dpmaif_isr(int irq, void *data)
 {
 	struct ccci_dpmaif *dp = data;
 	u32 ul = readl(dp->pd + PD_AP_UL_L2TISAR0) &
-		 ~readl(dp->ao + AO_UL_AP_L2TIMR0);
+		 ~readl(dp->pd + PD_AP_UL_L2TIMR0);
 	u32 dl = readl(dp->pd + PD_AP_DL_L2TISAR0) &
-		 ~readl(dp->ao + AO_UL_APDL_L2TIMR0);
+		 ~readl(dp->pd + PD_AP_DL_L2TIMR0);
 	bool poll = false;
 
 	clear_ip_busy(dp);
@@ -571,7 +628,7 @@ static int dpmaif_poll(struct napi_struct *napi, int budget)
  */
 static int link_open(struct net_device *ndev)
 {
-	struct dpmaif_link *l = wwan_netdev_drvpriv(ndev);
+	struct dpmaif_link *l = netdev_priv(ndev);
 	struct ccci_dpmaif *dp = l->dp;
 
 	if (!READ_ONCE(dp->running))
@@ -594,11 +651,24 @@ static void link_tx_timeout(struct net_device *ndev, unsigned int txqueue)
 	netif_tx_wake_all_queues(ndev);
 }
 
+static int link_siocdevprivate(struct net_device *ndev, struct ifreq *ifr,
+			       void __user *data, int cmd)
+{
+	switch (cmd) {
+	case SIOCDEVPRIVATE + 1:	/* ifc_ccmni_md_cfg */
+	case SIOCDEVPRIVATE + 4:	/* SIOPUSHPENDING */
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static const struct net_device_ops link_ops = {
 	.ndo_open = link_open,
 	.ndo_stop = link_stop,
 	.ndo_start_xmit = link_xmit,
 	.ndo_tx_timeout = link_tx_timeout,
+	.ndo_siocdevprivate = link_siocdevprivate,
 };
 
 static void link_setup(struct net_device *ndev)
@@ -618,7 +688,7 @@ static void link_setup(struct net_device *ndev)
 static ssize_t md_interface_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
-	struct dpmaif_link *l = wwan_netdev_drvpriv(to_net_dev(dev));
+	struct dpmaif_link *l = netdev_priv(to_net_dev(dev));
 
 	return sysfs_emit(buf, "%u\n", READ_ONCE(l->ch));
 }
@@ -628,7 +698,7 @@ static ssize_t md_interface_store(struct device *dev,
 				  const char *buf, size_t count)
 {
 	struct net_device *ndev = to_net_dev(dev);
-	struct dpmaif_link *l = wwan_netdev_drvpriv(ndev);
+	struct dpmaif_link *l = netdev_priv(ndev);
 	struct ccci_dpmaif *dp = l->dp;
 	struct net_device *other;
 	u32 ch;
@@ -661,70 +731,90 @@ static const struct attribute_group link_attr_group = {
 	.attrs = link_attrs,
 };
 
-static int link_new(void *ctxt, struct net_device *ndev, u32 if_id,
-		    struct netlink_ext_ack *extack)
+static int dpmaif_register_links(struct ccci_md *md, struct ccci_dpmaif *dp)
 {
-	struct ccci_dpmaif *dp = ctxt;
-	struct dpmaif_link *l = wwan_netdev_drvpriv(ndev);
-	int ret;
+	int i, ret;
 
-	if (if_id >= NUM_LINKS)
-		return -EINVAL;
-	if (rtnl_dereference(dp->links[if_id]))
-		return -EBUSY;
-	l->dp = dp;
-	l->ch = if_id;
-	ndev->sysfs_groups[0] = &link_attr_group;
-	ret = register_netdevice(ndev);
-	if (!ret)
-		rcu_assign_pointer(dp->links[if_id], ndev);
+	for (i = 0; i < NUM_LINKS; i++) {
+		char name[IFNAMSIZ];
+		struct net_device *ndev;
+		struct dpmaif_link *l;
+
+		if (i == NUM_LINKS - 1)
+			strscpy(name, "ccmni-lan", sizeof(name));
+		else
+			snprintf(name, sizeof(name), "ccmni%d", i);
+
+		ndev = alloc_netdev(sizeof(*l), name, NET_NAME_ENUM, link_setup);
+		if (!ndev) {
+			ret = -ENOMEM;
+			goto err_unregister;
+		}
+		SET_NETDEV_DEV(ndev, md->dev);
+		l = netdev_priv(ndev);
+		l->dp = dp;
+		l->ch = i;
+		ndev->sysfs_groups[0] = &link_attr_group;
+		ret = register_netdev(ndev);
+		if (ret) {
+			free_netdev(ndev);
+			goto err_unregister;
+		}
+		rcu_assign_pointer(dp->links[i], ndev);
+	}
+	return 0;
+
+err_unregister:
+	while (--i >= 0) {
+		struct net_device *ndev = rcu_access_pointer(dp->links[i]);
+
+		if (!ndev)
+			continue;
+		RCU_INIT_POINTER(dp->links[i], NULL);
+		unregister_netdev(ndev);
+	}
 	return ret;
 }
 
-static void link_del(void *ctxt, struct net_device *ndev, struct list_head *head)
+static void dpmaif_unregister_links(struct ccci_dpmaif *dp)
 {
-	struct ccci_dpmaif *dp = ctxt;
-	struct dpmaif_link *l = wwan_netdev_drvpriv(ndev);
+	int i;
 
-	RCU_INIT_POINTER(dp->links[l->ch], NULL);
-	unregister_netdevice_queue(ndev, head);
+	for (i = 0; i < NUM_LINKS; i++) {
+		struct net_device *ndev = rcu_access_pointer(dp->links[i]);
+
+		if (!ndev)
+			continue;
+		RCU_INIT_POINTER(dp->links[i], NULL);
+		unregister_netdev(ndev);
+	}
 }
-
-static const struct wwan_ops dpmaif_wwan_ops = {
-	.priv_size = sizeof(struct dpmaif_link),
-	.setup = link_setup,
-	.newlink = link_new,
-	.dellink = link_del,
-};
 
 /* ---- start and stop ---------------------------------------------------- */
 
 static void hw_reset(struct ccci_dpmaif *dp)
 {
-	rmw(dp->infra_mem, INFRA_PROT_DPMAIF, 0);
-	/* DPMAIF AO reset BIT(6) and PD reset BIT(2): infracfg +0x140..0x154 */
-	writel(BIT(6), dp->md->infra + INFRA_RST0_AO);
-	writel(BIT(6), dp->md->infra + INFRA_RST1_AO);
-	writel(BIT(2), dp->md->infra + INFRA_RST0_PD);
-	writel(BIT(2), dp->md->infra + INFRA_RST1_PD);
-}
+	u32 v;
 
-/*
- * The modem's view of its own DRAM for the downlink path: eight banks of
- * 64 MiB counted from its DRAM window, which the loader placed.
- */
-static void hw_md_remap(struct ccci_dpmaif *dp)
-{
-	u32 base = dp->md->md_mem_base;
-	int i;
-
-	writel(1 << 8 | 1, dp->ao + AO_REMAP_DOMAIN);
-	writel(7 << 8 | 6, dp->ao + AO_REMAP_CACHE);
-	for (i = 0; i < 8; i++, base += SZ_64M)
-		writel((base >> 24 & 0xff) |
-		       ((base + SZ_32M) >> 8 & 0xff0000) | BIT(16) | BIT(0),
-		       dp->ao + AO_REMAP_BANK(i));
-	rmw(dp->ao + AO_MISC_CFG1, 0, BIT(0));
+	/*
+	 * Stock MT6785 DPMAIF reset: protect infra TOPAXI_1 bit 4, pulse AO
+	 * reset BIT(6) and PD reset BIT(2) with 500 us delays, then unprotect.
+	 */
+	writel(INFRA_DPMAIF_PROT_BIT,
+	       dp->md->infra + INFRA_TOPAXI_PROTECTEN_1_SET);
+	if (readl_poll_timeout(dp->md->infra + INFRA_TOPAXI_PROTECT_STA1_1, v,
+			       v & INFRA_DPMAIF_PROT_BIT, 1, 1000))
+		dev_warn(dp->dev, "DPMAIF pre-reset protect timeout\n");
+	udelay(500);
+	rmw(dp->md->infra + INFRA_RST0_AO, 0, BIT(6));
+	udelay(500);
+	rmw(dp->md->infra + INFRA_RST1_AO, 0, BIT(6));
+	udelay(500);
+	rmw(dp->md->infra + INFRA_RST0_PD, 0, BIT(2));
+	udelay(500);
+	rmw(dp->md->infra + INFRA_RST1_PD, 0, BIT(2));
+	writel(INFRA_DPMAIF_PROT_BIT,
+	       dp->md->infra + INFRA_TOPAXI_PROTECTEN_1_CLR);
 }
 
 static int hw_irq_init(struct ccci_dpmaif *dp)
@@ -732,73 +822,98 @@ static int hw_irq_init(struct ccci_dpmaif *dp)
 	u32 v;
 
 	writel(~0, dp->pd + PD_AP_UL_L2TISAR0);
-	writel(UL_INT_EN, dp->ao + AO_UL_AP_L2TIMCR0);
-	writel((u32)~UL_INT_EN, dp->ao + AO_UL_AP_L2TIMSR0);
-	if (readl_poll_timeout(dp->ao + AO_UL_AP_L2TIMR0, v,
-			       (v & UL_INT_EN) != UL_INT_EN, 10, HW_TIMEOUT_US))
+	writel(UL_INT_EN, dp->pd + PD_AP_UL_L2TIMCR0);
+	writel((u32)~UL_INT_EN, dp->pd + PD_AP_UL_L2TIMSR0);
+	if (readl_poll_timeout(dp->pd + PD_AP_UL_L2TIMR0, v,
+			       !(v & UL_INT_EN), 10, HW_TIMEOUT_US))
 		return -ETIMEDOUT;
 	writel(~0, dp->pd + PD_AP_DL_L2TISAR0);
-	writel(DL_INT_EN, dp->ao + AO_UL_APDL_L2TIMCR0);
-	writel((u32)~DL_INT_EN, dp->ao + AO_UL_APDL_L2TIMSR0);
+	writel(DL_INT_EN, dp->pd + PD_AP_DL_L2TIMCR0);
+	writel((u32)~DL_INT_EN, dp->pd + PD_AP_DL_L2TIMSR0);
 	rmw(dp->ao + AO_DL_RDY_CHK_THRES, 0x7f, (u32)~DL_INT_EN & 0x7f);
-	if (readl_poll_timeout(dp->ao + AO_UL_APDL_L2TIMR0, v,
-			       (v & DL_INT_EN) != DL_INT_EN, 10, HW_TIMEOUT_US))
+	if (readl_poll_timeout(dp->pd + PD_AP_DL_L2TIMR0, v,
+			       !(v & DL_INT_EN), 10, HW_TIMEOUT_US))
 		return -ETIMEDOUT;
 	writel(~0, dp->pd + PD_AP_IP_BUSY);
-	writel(0, dp->ao + AO_UL_IP_BUSY_MASK);
+	writel(0, dp->pd + PD_AP_IP_BUSY_MASK);
+	return 0;
+}
+
+static int hw_rx_ring_config(struct ccci_dpmaif *dp, struct dpmaif_rx_ring *ring,
+			     bool is_frg)
+{
+	void __iomem *pd = dp->pd;
+	u32 frg = is_frg ? BAT_FRG_SEL : 0;
+	int i, ret;
+
+	writel(lower_32_bits(ring->bat_dma), pd + PD_DL_BAT_INIT_CON0);
+	rmw(pd + PD_DL_BAT_INIT_CON1, GENMASK(31, 24) | GENMASK(16, 0),
+	    (upper_32_bits(ring->bat_dma) & 0xff) << 24 | BAT_ENTRIES);
+	ret = hw_write(pd + PD_DL_BAT_INIT, frg | INIT_ALLSET, true);
+	if (ret)
+		return ret;
+	for (i = 0; i < RX_BUFS; i++) {
+		ret = rx_ring_lend(dp, ring, GFP_KERNEL);
+		if (ret)
+			return ret;
+	}
 	return 0;
 }
 
 static int hw_rx_init(struct ccci_dpmaif *dp)
 {
 	void __iomem *ao = dp->ao, *pd = dp->pd;
-	int i, ret;
+	int ret;
 
-	rmw(ao + AO_DL_PKTINFO_CON0, GENMASK(15, 8), (64 / 16) << 8);
+	rmw(ao + AO_DL_PKTINFO_CON0, GENMASK(15, 8), (RB_PIT_CHK_NUM / 16) << 8);
 	rmw(ao + AO_DL_PKTINFO_CON2, GENMASK(16, 8) | GENMASK(7, 0),
 	    (RX_BUF_SIZE / 128) << 8);
 	rmw(ao + AO_DL_PKTINFO_CON0, GENMASK(31, 16), 1 << 16);
-	/* 64-byte aligned packets */
 	rmw(ao + AO_DL_RDY_CHK_THRES, GENMASK(23, 22), BIT(23));
 	writel(DL_MTU, ao + AO_DL_PKTINFO_CON1);
 	rmw(ao + AO_DL_PKTINFO_CON2, GENMASK(31, 24), PIT_CHK_NUM << 24);
 	rmw(ao + AO_DL_RDY_CHK_THRES, GENMASK(21, 16), BAT_CHK_NUM << 16);
-	rmw(ao + AO_DL_PKTINFO_CON0, GENMASK(7, 0), RB_PIT_CHK_NUM);
-	rmw(pd + PD_DL_BAT_INIT_CON1, 0, BIT(22));
-	rmw(ao + AO_DL_RDY_CHK_THRES, 0, BIT(13));
 
-	writel(lower_32_bits(dp->bat_dma), pd + PD_DL_BAT_INIT_CON0);
-	rmw(pd + PD_DL_BAT_INIT_CON1, GENMASK(31, 24) | GENMASK(16, 0),
-	    (upper_32_bits(dp->bat_dma) & 0xff) << 24 | BAT_ENTRIES);
 	writel(lower_32_bits(dp->pit_dma), pd + PD_DL_PIT_INIT_CON0);
 	rmw(pd + PD_DL_PIT_INIT_CON1, GENMASK(31, 24) | GENMASK(15, 0),
 	    (upper_32_bits(dp->pit_dma) & 0xff) << 24 | PIT_ENTRIES);
-	ret = hw_write(pd + PD_DL_BAT_INIT, INIT_ALLSET, true);
+	rmw(pd + PD_DL_PIT_EN, 0, BIT(0));
+
+	ret = hw_rx_ring_config(dp, &dp->rx_bat, false);
 	if (!ret)
 		ret = hw_write(pd + PD_DL_PIT_INIT, INIT_ALLSET, true);
 	if (ret)
 		return ret;
-	/* the hardware checks the checksum */
-	rmw(ao + AO_DL_RDY_CHK_THRES, 0, BIT(31));
 
-	for (i = 0; i < RX_BUFS; i++) {
-		ret = rx_buf_lend(dp, GFP_KERNEL);
-		if (ret)
-			return ret;
-	}
-	ret = hw_write(pd + PD_DL_BAT_ADD, RX_BUFS, false);
+	rmw(ao + AO_DL_FRG_CON, BIT(28) | GENMASK(15, 8) | GENMASK(7, 0),
+	    BIT(28) | (FRG_BUF_SIZE / 128) << 8 | FRG_CHK_NUM);
+	ret = hw_rx_ring_config(dp, &dp->rx_frg, true);
 	if (ret)
 		return ret;
-	rmw(pd + PD_DL_BAT_INIT_CON1, 0, BIT(16));
+
+	/* enable hardware checksum check before committing BAT/FRG rings */
+	rmw(ao + AO_DL_RDY_CHK_THRES, 0, BIT(31));
+	ret = hw_write(pd + PD_DL_BAT_ADD, BAT_FRG_SEL | RX_BUFS, true);
+	if (!ret)
+		ret = hw_write(pd + PD_DL_BAT_ADD, RX_BUFS, true);
+	if (ret)
+		return ret;
+
+	rmw(pd + PD_DL_BAT_INIT_CON1, 0, BAT_FRG_SEL);
+	ret = hw_write(pd + PD_DL_BAT_INIT, BAT_FRG_SEL, true);
+	if (ret)
+		return ret;
+	rmw(pd + PD_DL_BAT_INIT_CON1, 0, BAT_FRG_SEL);
 	return hw_write(pd + PD_DL_BAT_INIT, 0, true);
 }
 
 static void hw_tx_init(struct ccci_dpmaif *dp)
 {
-	writel(lower_32_bits(dp->drb_dma), dp->ao + AO_UL_CHNL_CON0(0));
-	rmw(dp->ao + AO_UL_CHNL_CON1(0), GENMASK(31, 24) | GENMASK(15, 0),
+	writel(lower_32_bits(dp->drb_dma), dp->pd + PD_UL_CHNL_CON0(0));
+	rmw(dp->pd + PD_UL_CHNL_CON1(0), GENMASK(31, 24) | GENMASK(15, 0),
 	    (upper_32_bits(dp->drb_dma) & 0xff) << 24 | DRB_ENTRIES * 2);
-	rmw(dp->ao + AO_UL_CHNL_ARB0, 0, BIT(0) | BIT(8));
+	rmw(dp->pd + PD_UL_CHNL_ARB0, GENMASK(11, 8) | GENMASK(3, 0),
+	    BIT(0) | BIT(8));
 }
 
 static int hw_init(struct ccci_dpmaif *dp)
@@ -809,18 +924,16 @@ static int hw_init(struct ccci_dpmaif *dp)
 	rx_free_bufs(dp);
 	tx_free_all(dp);
 	memset(dp->pit, 0, PIT_ENTRIES * sizeof(*dp->pit));
-	memset(dp->bat, 0, BAT_ENTRIES * sizeof(*dp->bat));
+	memset(dp->rx_bat.bat, 0, BAT_ENTRIES * sizeof(*dp->rx_bat.bat));
+	memset(dp->rx_frg.bat, 0, BAT_ENTRIES * sizeof(*dp->rx_frg.bat));
 	memset(dp->drb, 0, DRB_ENTRIES * sizeof(*dp->drb));
-	dp->pit_rd = dp->bat_wr = dp->bat_rel = 0;
+	dp->pit_rd = 0;
+	dp->rx_bat.wr = dp->rx_bat.rel = 0;
+	dp->rx_frg.wr = dp->rx_frg.rel = 0;
 	dp->drb_wr = dp->drb_rel = 0;
 	dp->rx_drop = dp->tx_stopped = false;
 
-	rmw(dp->infra_mem, 0, INFRA_PROT_DPMAIF);
-	writel(0x7f, dp->pd + PD_AP_CG_EN);
-	rmw(dp->pd + PD_WDMA_WR_CHNL_CON3, GENMASK(31, 28), 0xe << 28);
-	rmw(dp->pd + PD_WDMA_WR_CMD_CON0, GENMASK(15, 0), 0);
-	hw_md_remap(dp);
-	writel(BIT(9) | BIT(10) | BIT(15) | BIT(16), dp->ao + 0x08c);
+	rmw(dp->md->infra + INFRA_DPMAIF_CFG, 0x3000, 0x1000);
 	ret = hw_irq_init(dp);
 	if (!ret)
 		ret = hw_rx_init(dp);
@@ -884,6 +997,19 @@ void ccci_dpmaif_stop(struct ccci_md *md)
 	clk_bulk_disable_unprepare(dp->num_clks, dp->clks);
 }
 
+static int rx_ring_alloc(struct device *dev, struct dpmaif_rx_ring *ring,
+			 u32 buf_size)
+{
+	ring->buf_size = buf_size;
+	ring->bat = dmam_alloc_coherent(dev, BAT_ENTRIES * sizeof(*ring->bat),
+					&ring->bat_dma, GFP_KERNEL);
+	ring->skb = devm_kcalloc(dev, BAT_ENTRIES, sizeof(*ring->skb),
+				 GFP_KERNEL);
+	ring->skb_dma = devm_kcalloc(dev, BAT_ENTRIES, sizeof(*ring->skb_dma),
+				     GFP_KERNEL);
+	return (!ring->bat || !ring->skb || !ring->skb_dma) ? -ENOMEM : 0;
+}
+
 static int dpmaif_probe_one(struct ccci_md *md, struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -905,29 +1031,21 @@ static int dpmaif_probe_one(struct ccci_md *md, struct platform_device *pdev)
 	dp->md_misc = devm_platform_ioremap_resource_byname(pdev, "pd-md-misc");
 	if (IS_ERR(dp->md_misc))
 		return PTR_ERR(dp->md_misc);
-	dp->infra_mem = devm_ioremap(dev, 0x10002000, 0x1000);
-	if (!dp->infra_mem)
-		return -ENOMEM;
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
 	if (ret)
 		return ret;
 	dp->pit = dmam_alloc_coherent(dev, PIT_ENTRIES * sizeof(*dp->pit),
 				      &dp->pit_dma, GFP_KERNEL);
-	dp->bat = dmam_alloc_coherent(dev, BAT_ENTRIES * sizeof(*dp->bat),
-				      &dp->bat_dma, GFP_KERNEL);
 	dp->drb = dmam_alloc_coherent(dev, DRB_ENTRIES * sizeof(*dp->drb),
 				      &dp->drb_dma, GFP_KERNEL);
-	dp->bat_skb = devm_kcalloc(dev, BAT_ENTRIES, sizeof(*dp->bat_skb),
-				   GFP_KERNEL);
-	dp->bat_skb_dma = devm_kcalloc(dev, BAT_ENTRIES,
-				       sizeof(*dp->bat_skb_dma), GFP_KERNEL);
 	dp->drb_skb = devm_kcalloc(dev, DRB_ENTRIES, sizeof(*dp->drb_skb),
 				   GFP_KERNEL);
 	dp->drb_skb_dma = devm_kcalloc(dev, DRB_ENTRIES,
 				       sizeof(*dp->drb_skb_dma), GFP_KERNEL);
-	if (!dp->pit || !dp->bat || !dp->drb || !dp->bat_skb ||
-	    !dp->bat_skb_dma || !dp->drb_skb || !dp->drb_skb_dma)
+	if (!dp->pit || !dp->drb || !dp->drb_skb || !dp->drb_skb_dma ||
+	    rx_ring_alloc(dev, &dp->rx_bat, RX_BUF_SIZE) ||
+	    rx_ring_alloc(dev, &dp->rx_frg, FRG_BUF_SIZE))
 		return -ENOMEM;
 
 	dp->num_clks = devm_clk_bulk_get_all(dev, &dp->clks);
@@ -945,7 +1063,7 @@ static int dpmaif_probe_one(struct ccci_md *md, struct platform_device *pdev)
 	if (!dp->napi_dev)
 		return -ENOMEM;
 	netif_napi_add(dp->napi_dev, &dp->napi, dpmaif_poll);
-	ret = wwan_register_ops(dev, &dpmaif_wwan_ops, dp, 0);
+	ret = dpmaif_register_links(md, dp);
 	if (ret) {
 		netif_napi_del(&dp->napi);
 		free_netdev(dp->napi_dev);
@@ -980,7 +1098,7 @@ void rosemary_ccci_dpmaif_exit(struct ccci_md *md)
 
 	if (!dp)
 		return;
-	wwan_unregister_ops(dp->dev);
+	dpmaif_unregister_links(dp);
 	netif_napi_del(&dp->napi);
 	free_netdev(dp->napi_dev);
 	rx_free_bufs(dp);

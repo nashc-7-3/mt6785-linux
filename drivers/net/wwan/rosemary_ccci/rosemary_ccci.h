@@ -23,6 +23,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
@@ -82,7 +83,7 @@ struct ccci_dpmaif;
 #define CCCI_PCM_TX		5
 #define CCCI_UART1_RX		6
 #define CCCI_UART1_TX		8
-#define CCCI_UART2_RX		10	/* AT */
+#define CCCI_UART2_RX		10	/* AT (ttyC0) */
 #define CCCI_UART2_TX		12
 #define CCCI_FS_RX		14
 #define CCCI_FS_TX		15
@@ -90,12 +91,39 @@ struct ccci_dpmaif;
 #define CCCI_RPC_TX		33
 #define CCCI_IPC_RX		34
 #define CCCI_IPC_TX		36
-#define CCCI_IPC_UART_RX	38	/* AGPS */
+#define CCCI_IPC_UART_RX	38	/* AGPS (ttyC2) */
 #define CCCI_IPC_UART_TX	40
-#define CCCI_MD_LOG_RX		42
+#define CCCI_MD_LOG_RX		42	/* ttyC1 */
 #define CCCI_MD_LOG_TX		43
+#define CCCI_IMSV_TX		52
+#define CCCI_IMSV_RX		53
+#define CCCI_IMSC_TX		54
+#define CCCI_IMSC_RX		55
+#define CCCI_IMSA_TX		56
+#define CCCI_IMSA_RX		57
+#define CCCI_IMSDC_TX		58
+#define CCCI_IMSDC_RX		59
+#define CCCI_UART3_RX		60	/* ttyC3 */
+#define CCCI_UART3_TX		61
 #define CCCI_STATUS_RX		67
 #define CCCI_STATUS_TX		68
+#define CCCI_MDL_MONITOR_RX	94
+#define CCCI_MDL_MONITOR_TX	95
+#define CCCI_IMSEM_TX		101
+#define CCCI_IMSEM_RX		102
+#define CCCI_IMSM_RX		169
+#define CCCI_IMSM_TX		170
+#define CCCI_WOA_RX		171
+#define CCCI_WOA_TX		172
+#define CCCI_SS_XCAP_RX		173
+#define CCCI_SS_XCAP_TX		174
+#define CCCI_BIP_RX		175
+#define CCCI_BIP_TX		176
+#define CCCI_TTY5_RX		181
+#define CCCI_TTY5_TX		182
+#define CCCI_TTY6_RX		183
+#define CCCI_TTY6_TX		184
+#define CCCI_VIRT_CH		254
 #define CCCI_MAX_CH		256
 
 /* control messages (ccci_header.data[1]) */
@@ -458,6 +486,12 @@ struct ccci_md {
 
 	/* boot */
 	struct work_struct boot_work;
+	struct notifier_block reboot_nb;
+	struct mutex stop_lock;	/* serialize reboot, shutdown and remove */
+	bool stopping;		/* terminal shutdown/remove, visible to workers */
+	bool ccif_irqs_on;	/* both CCIF interrupts have left IRQF_NO_AUTOEN */
+	bool wake_ccif_on;	/* CCIF IRQs armed as wakeup across system sleep */
+	bool wake_wdt_on;	/* MD WDT IRQ armed as wakeup across sleep */
 	bool rails_on;		/* this driver enabled vmodem and vsram_md */
 	bool pm_held;		/* the runtime-PM reference this driver owns */
 	bool wdt_irq_on;	/* the modem's watchdog interrupt is enabled */
@@ -489,9 +523,21 @@ struct ccci_md {
 	int num_ports;
 	struct mutex ports_lock;
 	dev_t devt;
+	struct kobject *ccci_kobj;
+	spinlock_t mdx_lock;
+	struct list_head mdx_clients;
+	u32 md_type;
+	u32 efun_state;
 
 	struct ccci_dpmaif *dp;		/* the packet data path */
 	bool no_boot_info;		/* the loader gave us nothing to boot */
+};
+
+enum ccci_port_kind {
+	PORT_KIND_CH,
+	PORT_KIND_TTY,
+	PORT_KIND_IOCTL,
+	PORT_KIND_MDX_STA,
 };
 
 /* a channel pair handed to userspace */
@@ -499,6 +545,7 @@ struct ccci_port {
 	const char *name;
 	u16 rx_ch, tx_ch;
 	u8 txq;
+	enum ccci_port_kind kind;
 	bool user_header;
 	bool cdev_added;		/* the char device went into the kernel */
 	struct ccci_md *md;
@@ -549,8 +596,11 @@ void ccci_send_runtime_data(struct ccci_md *md, const void *query);
 
 /* port.c */
 int ccci_ports_init(struct ccci_md *md);
+void ccci_ports_reset(struct ccci_md *md);
 void ccci_ports_exit(struct ccci_md *md);
 void ccci_ports_online(struct ccci_md *md, bool on);
+void ccci_mdx_notify(struct ccci_md *md, enum ccci_state state,
+		     const char *reason);
 bool ccci_port_recv(struct ccci_md *md, const struct ccci_header *h,
 		    const void *pkt, size_t len);
 
