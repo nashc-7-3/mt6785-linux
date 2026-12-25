@@ -19,12 +19,14 @@
  * mt8192 board driver in this tree for the card's shape.
  */
 
+#include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <sound/jack.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 
@@ -109,10 +111,6 @@ static struct snd_soc_jack_pin mt6785_mt6359_jack_pins[] = {
 	{
 		.pin = "Headphone Jack",
 		.mask = SND_JACK_HEADPHONE,
-	},
-	{
-		.pin = "Headset Mic",
-		.mask = SND_JACK_MICROPHONE,
 	},
 };
 
@@ -353,8 +351,10 @@ static int mt6785_mt6359_init(struct snd_soc_pcm_runtime *rtd)
 	 * card publishes it and hands it to that block, which reports plug,
 	 * unplug and the headset's buttons through it.
 	 */
-	if (!mt6785_mt6359_accdet)
+	if (!mt6785_mt6359_accdet) {
+		dev_warn(rtd->dev, "accdet component not bound; jack detection disabled\n");
 		return 0;
+	}
 
 	ret = snd_soc_card_jack_new_pins(rtd->card, "Headset Jack",
 					 SND_JACK_HEADSET | SND_JACK_BTN_0 |
@@ -366,9 +366,39 @@ static int mt6785_mt6359_init(struct snd_soc_pcm_runtime *rtd)
 	if (ret)
 		return ret;
 
-	return mt6359_accdet_enable_jack_detect(mt6785_mt6359_accdet,
-						&mt6785_mt6359_jack);
+	ret = mt6359_accdet_enable_jack_detect(mt6785_mt6359_accdet,
+					       &mt6785_mt6359_jack);
+	dev_info(rtd->dev, "accdet jack detect enable: %d\n", ret);
+	return ret;
 }
+
+/* RMX3085: a mono digital speaker on I2S3 alongside the PMIC receiver. */
+SND_SOC_DAILINK_DEFS(speaker,
+		     DAILINK_COMP_ARRAY(COMP_CPU("I2S3")),
+		     DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "aw88264-aif")),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+static int mt6785_speaker_fixup(struct snd_soc_pcm_runtime *rtd,
+			       struct snd_pcm_hw_params *params)
+{
+	/* The Realme AFE expands the DL1 PCM16 samples into 32-bit slots. */
+	snd_mask_none(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT));
+	params_set_format(params, SNDRV_PCM_FORMAT_S32_LE);
+	return 0;
+}
+
+static int mt6785_speaker_params(struct snd_pcm_substream *substream,
+				 struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	return snd_soc_dai_set_sysclk(snd_soc_rtd_to_cpu(rtd, 0), 0,
+				      params_rate(params) * 128, SND_SOC_CLOCK_OUT);
+}
+
+static const struct snd_soc_ops mt6785_speaker_ops = {
+	.hw_params = mt6785_speaker_params,
+};
 
 static struct snd_soc_dai_link mt6785_mt6359_dai_links[] = {
 	/* front ends */
@@ -422,6 +452,16 @@ static struct snd_soc_dai_link mt6785_mt6359_dai_links[] = {
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(modem_pcm2),
 	},
+	{
+		.name = "I2S3",
+		.no_pcm = 1,
+		.playback_only = 1,
+		.ignore = 1,
+		.ignore_pmdown_time = 1,
+		.be_hw_params_fixup = mt6785_speaker_fixup,
+		.ops = &mt6785_speaker_ops,
+		SND_SOC_DAILINK_REG(speaker),
+	},
 };
 
 static struct snd_soc_card mt6785_mt6359_card = {
@@ -452,6 +492,7 @@ static int mt6785_mt6359_dev_probe(struct platform_device *pdev)
 	struct snd_soc_card *card = &mt6785_mt6359_card;
 	struct device *dev = &pdev->dev;
 	struct device_node *platform_node, *accdet_node;
+	struct device_node *amp __free(device_node) = NULL;
 	struct platform_device *accdet_pdev;
 	struct snd_soc_dai_link *link;
 	int i, ret;
@@ -467,8 +508,30 @@ static int mt6785_mt6359_dev_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL,
 				     "mediatek,platform is missing\n");
 
-	for_each_card_prelinks(card, i, link)
+	amp = of_parse_phandle(dev->of_node, "mediatek,speaker-codec", 0);
+	if (amp) {
+		struct i2c_client *client = of_find_i2c_device_by_node(amp);
+		bool ready = client && snd_soc_lookup_component(&client->dev, NULL);
+
+		if (client)
+			put_device(&client->dev);
+		if (!ready) {
+			ret = driver_deferred_probe_check_state(dev);
+			if (ret == -EPROBE_DEFER)
+				goto err_put;
+			dev_warn(dev, "no speaker amp (%s), keeping analog audio only\n",
+				 client ? "codec unbound" : "no I2C device");
+			of_node_put(amp);
+			amp = NULL;
+		}
+	}
+	for_each_card_prelinks(card, i, link) {
 		link->platforms->of_node = platform_node;
+		if (link->codecs == speaker_codecs) {
+			link->ignore = !amp;
+			link->codecs->of_node = amp;
+		}
+	}
 
 	/*
 	 * The codec's accessory detection is an MFD child of the PMIC, so it is

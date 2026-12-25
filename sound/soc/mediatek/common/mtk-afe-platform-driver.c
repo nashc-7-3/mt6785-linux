@@ -135,7 +135,13 @@ snd_pcm_uframes_t mtk_afe_pcm_pointer(struct snd_soc_component *component,
 	hw_base = ((unsigned long long)hw_base_upper32 << 32) | hw_base_lower32;
 
 	if (!hw_ptr || !hw_base) {
-		dev_err(dev, "hw_ptr or hw_base = 0 err\n");
+		unsigned int enabled = 0;
+
+		if (memif_data->enable_shift >= 0)
+			regmap_read(regmap, memif_data->enable_reg, &enabled);
+		dev_err_ratelimited(dev, "%s DMA stalled: current_valid=%d base_valid=%d enable_reg=%#x irq=%d\n",
+				    memif_data->name, !!hw_ptr, !!hw_base,
+				    enabled, memif->irq_usage);
 		return 0;
 	}
 

@@ -12,6 +12,7 @@
 #include "mt6785-afe-gpio.h"
 
 static struct pinctrl *aud_pinctrl;
+static bool aud_default_only;
 
 enum mt6785_afe_gpio {
 	MT6785_AFE_GPIO_DAT_MISO_OFF,
@@ -112,6 +113,7 @@ static int mt6785_afe_gpio_select(struct device *dev,
 
 int mt6785_afe_gpio_init(struct device *dev)
 {
+	struct pinctrl_state *default_state;
 	int i, ret;
 	int missing = 0;
 	int first_err = 0;
@@ -122,6 +124,25 @@ int mt6785_afe_gpio_init(struct device *dev)
 		dev_err(dev, "%s(), ret %d, cannot get aud_pinctrl!\n",
 			__func__, ret);
 		return ret;
+	}
+
+	/*
+	 * Boards that declare a combined "default" pinctrl state hold all
+	 * MTKAIF/I2S pins active together. Avoid switching single-group states
+	 * on the same pinctrl handle, which unclaims all other audio pins.
+	 */
+	default_state = pinctrl_lookup_state(aud_pinctrl, "default");
+	if (!IS_ERR(default_state)) {
+		ret = pinctrl_select_state(aud_pinctrl, default_state);
+		if (ret) {
+			dev_err(dev, "%s(), failed to select default state: %d\n",
+				__func__, ret);
+			return ret;
+		}
+		aud_default_only = true;
+		dev_info(dev, "%s(), using persistent default audio pinctrl state\n",
+			 __func__);
+		return 0;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(aud_gpios); i++) {
@@ -154,13 +175,15 @@ EXPORT_SYMBOL(mt6785_afe_gpio_init);
 
 static int mt6785_afe_gpio_adda_dl(struct device *dev, bool enable)
 {
-	if (enable) {
-		return mt6785_afe_gpio_select(dev,
-					      MT6785_AFE_GPIO_DAT_MOSI_ON);
-	} else {
-		return mt6785_afe_gpio_select(dev,
-					      MT6785_AFE_GPIO_DAT_MOSI_OFF);
-	}
+	int ret;
+
+	if (enable)
+		ret = mt6785_afe_gpio_select(dev, MT6785_AFE_GPIO_DAT_MOSI_ON);
+	else
+		ret = mt6785_afe_gpio_select(dev, MT6785_AFE_GPIO_DAT_MOSI_OFF);
+
+	dev_info(dev, "afe gpio adda_dl enable=%d ret=%d\n", enable, ret);
+	return ret;
 }
 
 static int mt6785_afe_gpio_adda_ul(struct device *dev, bool enable)
@@ -199,6 +222,9 @@ static int mt6785_afe_gpio_adda_ch34_ul(struct device *dev, bool enable)
 int mt6785_afe_gpio_request(struct device *dev, bool enable,
 			    int dai, int uplink)
 {
+	if (aud_default_only)
+		return 0;
+
 	guard(mutex)(&gpio_request_mutex);
 	switch (dai) {
 	case MT6785_DAI_ADDA:

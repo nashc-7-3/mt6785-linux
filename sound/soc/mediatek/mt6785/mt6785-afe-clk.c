@@ -9,6 +9,7 @@
 #include <linux/arm-smccc.h>
 #include <linux/clk.h>
 #include <linux/mfd/syscon.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
 
 #include "mt6785-afe-clk.h"
@@ -26,6 +27,7 @@ static const char *aud_clks[CLK_NUM] = {
 	[CLK_INFRA_AUDIO_26M] = "infra_audio_26m",
 	[CLK_MUX_AUDIO] = "top_audio",
 	[CLK_MUX_AUDIOINTBUS] = "top_audio_intbus",
+	[CLK_INTBUS_MAINPLL_DIV8] = "mainpll_d2_d4",
 	[CLK_TOP_MUX_AUD_1] = "top_audio1",
 	[CLK_TOP_APLL1_CK] = "apll1",
 	[CLK_TOP_MUX_AUD_2] = "top_audio2",
@@ -232,13 +234,13 @@ int mt6785_afe_enable_clock(struct mtk_base_afe *afe)
 		goto EXIT;
 	}
 
-	ret = mt6785_set_audio_int_bus_parent(afe, CLK_CLK26M);
-	if (ret) {
-		dev_err(afe->dev, "%s clk_set_parent %s-%s fail %d\n",
-			__func__, aud_clks[CLK_MUX_AUDIOINTBUS],
-			aud_clks[CLK_CLK26M], ret);
+	/* RMX3085 runs the DMA bus from MAINPLL/8 while the AFE is active.
+	 * Older boards only describe the 26 MHz standby parent.
+	 */
+	ret = mt6785_set_audio_int_bus_parent(afe, afe_priv->clk[CLK_INTBUS_MAINPLL_DIV8] ?
+					      CLK_INTBUS_MAINPLL_DIV8 : CLK_CLK26M);
+	if (ret)
 		goto EXIT;
-	}
 
 	ret = clk_set_parent(afe_priv->clk[CLK_TOP_MUX_AUDIO_H],
 			     afe_priv->clk[CLK_TOP_APLL2_CK]);
@@ -568,8 +570,15 @@ int mt6785_init_clock(struct mtk_base_afe *afe)
 	for (i = 0; i < CLK_NUM; i++) {
 		if (!aud_clks[i])
 			continue;
+		if (i == CLK_INTBUS_MAINPLL_DIV8 &&
+		    of_property_match_string(of_node, "clock-names", aud_clks[i]) < 0)
+			continue;
 		afe_priv->clk[i] = devm_clk_get(afe->dev, aud_clks[i]);
 		if (IS_ERR(afe_priv->clk[i])) {
+			if (i == CLK_INTBUS_MAINPLL_DIV8 ||
+			    PTR_ERR(afe_priv->clk[i]) == -EPROBE_DEFER)
+				return dev_err_probe(afe->dev, PTR_ERR(afe_priv->clk[i]),
+						     "cannot get %s\n", aud_clks[i]);
 			dev_warn(afe->dev, "%s devm_clk_get %s fail, ret %ld\n",
 				 __func__,
 				 aud_clks[i], PTR_ERR(afe_priv->clk[i]));

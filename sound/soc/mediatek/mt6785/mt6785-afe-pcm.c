@@ -94,6 +94,34 @@ static int mt6785_get_memif_pbuf_size(struct snd_pcm_substream *substream)
 			 SNDRV_PCM_FMTBIT_S24_LE |\
 			 SNDRV_PCM_FMTBIT_S32_LE)
 
+static int mt6785_memif_trigger(struct snd_pcm_substream *substream, int cmd,
+			       struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	int ret;
+
+	/* A memif can be enabled while the global AFE switch is off.
+	 * Restore the switch before starting playback or capture DMA.
+	 */
+	if (cmd == SNDRV_PCM_TRIGGER_START || cmd == SNDRV_PCM_TRIGGER_RESUME) {
+		ret = regmap_update_bits(afe->regmap, AFE_DAC_CON0,
+					 AFE_ON_MASK_SFT, AFE_ON_MASK_SFT);
+		if (ret)
+			return ret;
+	}
+
+	return mtk_afe_fe_trigger(substream, cmd, dai);
+}
+
+static const struct snd_soc_dai_ops mt6785_memif_ops = {
+	.startup = mtk_afe_fe_startup,
+	.shutdown = mtk_afe_fe_shutdown,
+	.hw_params = mtk_afe_fe_hw_params,
+	.hw_free = mtk_afe_fe_hw_free,
+	.prepare = mtk_afe_fe_prepare,
+	.trigger = mt6785_memif_trigger,
+};
+
 static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 	/* FE DAIs: memory intefaces to CPU */
 	{
@@ -106,7 +134,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "DL12",
@@ -118,7 +146,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "DL2",
@@ -130,7 +158,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "DL3",
@@ -142,7 +170,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "DL4",
@@ -154,7 +182,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "DL5",
@@ -166,7 +194,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "DL6",
@@ -178,7 +206,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "DL7",
@@ -190,7 +218,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "DL8",
@@ -202,7 +230,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL1",
@@ -214,7 +242,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL2",
@@ -226,7 +254,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL3",
@@ -238,7 +266,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL4",
@@ -250,7 +278,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL5",
@@ -262,7 +290,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL6",
@@ -274,7 +302,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL7",
@@ -286,7 +314,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL8",
@@ -298,7 +326,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL_MONO_1",
@@ -310,7 +338,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_DAI_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL_MONO_2",
@@ -322,7 +350,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_DAI_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "UL_MONO_3",
@@ -334,7 +362,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_DAI_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 	{
 		.name = "HDMI",
@@ -346,7 +374,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_memif_ops,
 	},
 };
 
@@ -729,14 +757,18 @@ static const struct mtk_base_memif_data memif_data[MT6785_MEMIF_NUM] = {
 		.mono_shift = DL1_MONO_SFT,
 		.enable_reg = AFE_DAC_CON0,
 		.enable_shift = DL1_ON_SFT,
+		/* No agent-disable register. Offset 0 is AUDIO_TOP_CON0. */
+		.agent_disable_reg = -1,
 		.hd_reg = AFE_DL1_CON0,
 		.hd_shift = DL1_HD_MODE_SFT,
 		.hd_align_reg = AFE_DL1_CON0,
 		.hd_align_mshift = DL1_HALIGN_SFT,
 		.pbuf_reg = AFE_DL1_CON0,
 		.pbuf_shift = DL1_PBUF_SIZE_SFT,
+		.pbuf_mask = DL1_PBUF_SIZE_MASK,
 		.minlen_reg = AFE_DL1_CON0,
 		.minlen_shift = DL1_MINLEN_SFT,
+		.minlen_mask = DL1_MINLEN_MASK,
 	},
 	[MT6785_MEMIF_DL12] = {
 		.name = "DL12",
@@ -1023,6 +1055,7 @@ static const struct mtk_base_memif_data memif_data[MT6785_MEMIF_NUM] = {
 		.quad_ch_mask = VUL12_4CH_EN_MASK,
 		.enable_reg = AFE_DAC_CON0,
 		.enable_shift = VUL12_ON_SFT,
+		.agent_disable_reg = -1,
 		.hd_reg = AFE_VUL12_CON0,
 		.hd_shift = VUL12_HD_MODE_SFT,
 		.hd_align_reg = AFE_VUL12_CON0,
@@ -1826,7 +1859,7 @@ static const struct regmap_config mt6785_afe_regmap_config = {
 	.val_bits = 32,
 	.volatile_reg = mt6785_is_volatile_reg,
 	.max_register = AFE_MAX_REGISTER,
-	.num_reg_defaults_raw = AFE_MAX_REGISTER,
+	.num_reg_defaults_raw = AFE_MAX_REGISTER / sizeof(u32) + 1,
 	.cache_type = REGCACHE_FLAT,
 };
 

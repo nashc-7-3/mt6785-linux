@@ -447,9 +447,42 @@ static int mtk_adda_dl_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
 
+	dev_info(afe->dev, "%s(), name %s, event 0x%x\n",
+		 __func__, w->name, event);
+
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		mt6785_afe_gpio_request(afe->dev, true, MT6785_DAI_ADDA, 0);
+		break;
+	case SND_SOC_DAPM_POST_PMU:
+		{
+			unsigned int top0 = 0, top1 = 0, dac0 = 0;
+			unsigned int c3 = 0, c4 = 0, src0 = 0, uldl = 0;
+			unsigned int fmon = 0, lmon = 0, rmon = 0, omon = 0;
+			unsigned int lmon2 = 0, omon2 = 0;
+
+			usleep_range(5000, 6000);
+			regmap_read(afe->regmap, AUDIO_TOP_CON0, &top0);
+			regmap_read(afe->regmap, AUDIO_TOP_CON1, &top1);
+			regmap_read(afe->regmap, AFE_DAC_CON0, &dac0);
+			regmap_read(afe->regmap, AFE_CONN3, &c3);
+			regmap_read(afe->regmap, AFE_CONN4, &c4);
+			regmap_read(afe->regmap, AFE_ADDA_DL_SRC2_CON0, &src0);
+			regmap_read(afe->regmap, AFE_ADDA_UL_DL_CON0, &uldl);
+			regmap_read(afe->regmap, AFE_ADDA_DL_SDM_FIFO_MON, &fmon);
+			regmap_read(afe->regmap, AFE_ADDA_DL_SRC_LCH_MON, &lmon);
+			regmap_read(afe->regmap, AFE_ADDA_DL_SRC_RCH_MON, &rmon);
+			regmap_read(afe->regmap, AFE_ADDA_DL_SDM_OUT_MON, &omon);
+			usleep_range(10000, 12000);
+			regmap_read(afe->regmap, AFE_ADDA_DL_SRC_LCH_MON, &lmon2);
+			regmap_read(afe->regmap, AFE_ADDA_DL_SDM_OUT_MON, &omon2);
+			dev_info(afe->dev,
+				 "adda dl post: top0=0x%x top1=0x%x dac0=0x%x conn3=0x%x conn4=0x%x src0=0x%x uldl=0x%x\n",
+				 top0, top1, dac0, c3, c4, src0, uldl);
+			dev_info(afe->dev,
+				 "adda dl mon: fifo=0x%x L=0x%x/0x%x R=0x%x sdm_out=0x%x/0x%x\n",
+				 fmon, lmon, lmon2, rmon, omon, omon2);
+		}
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		/* should delayed 1/fs(smallest is 8k) = 125us before afe off */
@@ -859,7 +892,8 @@ static const struct snd_soc_dapm_widget mtk_dai_adda_widgets[] = {
 			      AFE_ADDA_DL_SRC2_CON0,
 			      DL_2_SRC_ON_TMP_CTL_PRE_SFT, 0,
 			      mtk_adda_dl_event,
-			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			      SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_SUPPLY_S("ADDA CH34 Playback Enable",
 			      SUPPLY_SEQ_ADDA_DL_ON,
 			      AFE_ADDA_3RD_DAC_DL_SRC2_CON0,
@@ -1079,6 +1113,9 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 	unsigned int rate = params_rate(params);
 	int id = dai->id;
 
+	dev_info(afe->dev, "%s(), id %d, stream %d, rate %u\n",
+		 __func__, id, substream->stream, rate);
+
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		unsigned int dl_src2_con0 = 0;
 		unsigned int dl_src2_con1 = 0;
@@ -1106,12 +1143,30 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 		dl_src2_con0 |= (0x01 << DL_2_GAIN_ON_CTL_PRE_SFT);
 
 		if (id == MT6785_DAI_ADDA) {
+			unsigned int old_src0 = 0, new_src0 = 0;
+
 			/* clean predistortion */
 			regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON0, 0);
 			regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON1, 0);
 
-			regmap_write(afe->regmap,
-				     AFE_ADDA_DL_SRC2_CON0, dl_src2_con0);
+			/*
+			 * Preserve DL_2_SRC_ON_TMP_CTL_PRE (bit 0): DAPM owns
+			 * that bit via "ADDA Playback Enable", and a raw write
+			 * here silently clears it if hw_params runs while the
+			 * path is already powered (leaving 0x83001802 during
+			 * active earpiece calls).
+			 */
+			regmap_read(afe->regmap, AFE_ADDA_DL_SRC2_CON0,
+				    &old_src0);
+			regmap_update_bits(afe->regmap,
+					   AFE_ADDA_DL_SRC2_CON0,
+					   ~DL_2_SRC_ON_TMP_CTL_PRE_MASK_SFT,
+					   dl_src2_con0);
+			regmap_read(afe->regmap, AFE_ADDA_DL_SRC2_CON0,
+				    &new_src0);
+			dev_info(afe->dev,
+				 "%s(), dl src0 0x%x -> 0x%x (req 0x%x)\n",
+				 __func__, old_src0, new_src0, dl_src2_con0);
 			regmap_write(afe->regmap,
 				     AFE_ADDA_DL_SRC2_CON1, dl_src2_con1);
 
@@ -1143,8 +1198,10 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 			regmap_write(afe->regmap,
 				     AFE_ADDA_3RD_DAC_PREDIS_CON1, 0);
 
-			regmap_write(afe->regmap, AFE_ADDA_3RD_DAC_DL_SRC2_CON0,
-				     dl_src2_con0);
+			regmap_update_bits(afe->regmap,
+					   AFE_ADDA_3RD_DAC_DL_SRC2_CON0,
+					   ~DL_2_SRC_ON_TMP_CTL_PRE_MASK_SFT,
+					   dl_src2_con0);
 			regmap_write(afe->regmap, AFE_ADDA_3RD_DAC_DL_SRC2_CON1,
 				     dl_src2_con1);
 

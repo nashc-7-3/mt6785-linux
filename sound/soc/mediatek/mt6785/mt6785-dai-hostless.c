@@ -40,6 +40,9 @@ static const struct snd_soc_dapm_route mtk_dai_hostless_routes[] = {
 	{"ADDA_DL_CH1", "PCM_2_CAP_CH1", "Hostless Speech DL"},
 	{"ADDA_DL_CH2", "PCM_2_CAP_CH1", "Hostless Speech DL"},
 	{"ADDA_DL_CH2", "PCM_2_CAP_CH2", "Hostless Speech DL"},
+	{"I2S3_CH1", "PCM_2_CAP_CH1", "Hostless Speech DL"},
+	{"I2S3_CH2", "PCM_2_CAP_CH1", "Hostless Speech DL"},
+	{"I2S3_CH2", "PCM_2_CAP_CH2", "Hostless Speech DL"},
 	{"PCM_2_PB_CH1", "ADDA_UL_CH1", "Hostless Speech DL"},
 	{"PCM_2_PB_CH2", "ADDA_UL_CH2", "Hostless Speech DL"},
 
