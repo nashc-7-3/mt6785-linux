@@ -1082,6 +1082,13 @@ config DRM_PANEL_SAMSUNG_S6E8AA5X01_AMS561RA01
 	  ~5.6 inch AMOLED display, and the controller is driven by the MIPI
 	  DSI protocol with 4 lanes.
 
+config DRM_PANEL_SAMSUNG_AMS643XY04
+	tristate "Samsung AMS643XY04 boot video panel"
+	depends on OF && DRM_MIPI_DSI && BACKLIGHT_CLASS_DEVICE
+	help
+	  Brightness and panel sleep for the Realme 8 using the video stream
+	  inherited from its bootloader. The bootloader supplies the rails.
+
 config DRM_PANEL_SAMSUNG_S6E8FC0
 	tristate "Samsung S6E8FC0 DSI controller"
 	depends on OF

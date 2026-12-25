@@ -147,6 +147,7 @@ struct mtk_smi {
 	};
 	struct device			*smi_common_dev; /* for sub common */
 	const struct mtk_smi_common_plat *plat;
+	bool				keep_boot_video;
 };
 
 struct mtk_smi_larb { /* larb: local arbiter */
@@ -685,6 +686,13 @@ static int mtk_smi_dts_clk_init(struct device *dev, struct mtk_smi *smi,
 	return ret;
 }
 
+static void mtk_smi_larb_disable_clks(void *data)
+{
+	struct mtk_smi_larb *larb = data;
+
+	clk_bulk_disable_unprepare(larb->smi.clk_num, larb->smi.clks);
+}
+
 static int mtk_smi_larb_probe(struct platform_device *pdev)
 {
 	struct mtk_smi_larb *larb;
@@ -707,6 +715,17 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 		return ret;
 
 	larb->smi.dev = dev;
+	larb->smi.keep_boot_video = of_property_read_bool(dev->of_node,
+							 "mediatek,keep-boot-video");
+	if (larb->smi.keep_boot_video) {
+		ret = clk_bulk_prepare_enable(larb->smi.clk_num, larb->smi.clks);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, mtk_smi_larb_disable_clks,
+					       larb);
+		if (ret)
+			return ret;
+	}
 
 	/* an IOMMU that binds this larb replaces these two */
 	larb->mmu = &larb->no_mmu;
@@ -774,10 +793,30 @@ static int __maybe_unused mtk_smi_larb_suspend(struct device *dev)
 	return 0;
 }
 
+static int __maybe_unused mtk_smi_larb_suspend_late(struct device *dev)
+{
+	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+
+	if (larb->smi.keep_boot_video)
+		return 0;
+
+	return pm_runtime_force_suspend(dev);
+}
+
+static int __maybe_unused mtk_smi_larb_resume_early(struct device *dev)
+{
+	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+
+	if (larb->smi.keep_boot_video)
+		return 0;
+
+	return pm_runtime_force_resume(dev);
+}
+
 static const struct dev_pm_ops smi_larb_pm_ops = {
 	SET_RUNTIME_PM_OPS(mtk_smi_larb_suspend, mtk_smi_larb_resume, NULL)
-	SET_LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				     pm_runtime_force_resume)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(mtk_smi_larb_suspend_late,
+				     mtk_smi_larb_resume_early)
 };
 
 static struct platform_driver mtk_smi_larb_driver = {
@@ -924,6 +963,8 @@ static int mtk_smi_common_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	common->dev = dev;
 	common->plat = of_device_get_match_data(dev);
+	common->keep_boot_video = of_property_read_bool(dev->of_node,
+							"mediatek,keep-boot-video");
 
 	if (common->plat->has_gals) {
 		if (common->plat->type == MTK_SMI_GEN2)
@@ -1006,10 +1047,30 @@ static int __maybe_unused mtk_smi_common_suspend(struct device *dev)
 	return 0;
 }
 
+static int __maybe_unused mtk_smi_common_suspend_late(struct device *dev)
+{
+	struct mtk_smi *common = dev_get_drvdata(dev);
+
+	if (common->keep_boot_video)
+		return 0;
+
+	return pm_runtime_force_suspend(dev);
+}
+
+static int __maybe_unused mtk_smi_common_resume_early(struct device *dev)
+{
+	struct mtk_smi *common = dev_get_drvdata(dev);
+
+	if (common->keep_boot_video)
+		return 0;
+
+	return pm_runtime_force_resume(dev);
+}
+
 static const struct dev_pm_ops smi_common_pm_ops = {
 	SET_RUNTIME_PM_OPS(mtk_smi_common_suspend, mtk_smi_common_resume, NULL)
-	SET_LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				     pm_runtime_force_resume)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(mtk_smi_common_suspend_late,
+				     mtk_smi_common_resume_early)
 };
 
 static struct platform_driver mtk_smi_common_driver = {

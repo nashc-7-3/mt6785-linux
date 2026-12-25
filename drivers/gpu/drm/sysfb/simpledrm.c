@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/aperture.h>
+#include <linux/backlight.h>
 #include <linux/clk.h>
+#include <linux/io.h>
 #include <linux/minmax.h>
+#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_clk.h>
 #include <linux/of_reserved_mem.h>
@@ -583,8 +586,51 @@ static const struct drm_plane_funcs simpledrm_primary_plane_funcs = {
 	.destroy = drm_plane_cleanup,
 };
 
+/* The panel may register after simpledrm. Keep the firmware console usable
+ * even if the DSI host never probes, and match a fresh device on each DPMS
+ * transition so unbind/rebind cannot leave a stale backlight pointer.
+ */
+static void simpledrm_panel_power(struct drm_crtc *crtc, bool on)
+{
+	struct drm_device *drm = crtc->dev;
+	struct device_node *panel;
+	struct backlight_device *bl;
+	int ret;
+
+	if (!IS_REACHABLE(CONFIG_DRM_PANEL_SAMSUNG_AMS643XY04) || !drm->dev->of_node)
+		return;
+
+	panel = of_parse_phandle(drm->dev->of_node, "panel", 0);
+	if (!panel)
+		return;
+	bl = of_device_is_compatible(panel, "samsung,ams643xy04") ?
+		of_find_backlight_by_node(panel) : NULL;
+	of_node_put(panel);
+	if (!bl)
+		return;
+
+	ret = on ? backlight_enable(bl) : backlight_disable(bl);
+	put_device(&bl->dev);
+	if (ret < 0)
+		drm_err_ratelimited(drm, "panel %s failed: %d\n", on ? "wake" : "sleep", ret);
+}
+
+static void simpledrm_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	if (!drm_atomic_get_old_crtc_state(state, crtc)->active)
+		simpledrm_panel_power(crtc, true);
+}
+
+static void simpledrm_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	if (!drm_atomic_get_new_crtc_state(state, crtc)->active)
+		simpledrm_panel_power(crtc, false);
+}
+
 static const struct drm_crtc_helper_funcs simpledrm_crtc_helper_funcs = {
 	DRM_SYSFB_CRTC_HELPER_FUNCS,
+	.atomic_enable = simpledrm_crtc_enable,
+	.atomic_disable = simpledrm_crtc_disable,
 };
 
 static const struct drm_crtc_funcs simpledrm_crtc_funcs = {
@@ -612,6 +658,90 @@ static const struct drm_mode_config_funcs simpledrm_mode_config_funcs = {
 /*
  * Init / Cleanup
  */
+
+/* LK enables OVL_2L0 -> RSZ0 -> OVL0. Altering SRC_CON here can stop
+ * the live pipeline. Only erase disjoint alpha buffers in reserved VRAM.
+ */
+static void mt6785_clear_overlays(struct drm_device *dev, void __iomem *ovl,
+				 const char *name, int layers, const struct resource *mem,
+				 u64 live, u64 size, int width, int height, int stride)
+{
+	u32 mask;
+	int i;
+
+	if (!ovl || !(readl(ovl + 0x0c) & BIT(0)))
+		return;
+
+	mask = readl(ovl + 0x2c);
+	for (i = 0; i < layers; i++) {
+		void __iomem *layer = ovl + i * 0x20;
+		void __iomem *buf;
+		u32 con, dims, pitch, w, h;
+		u64 pa, len;
+
+		if (!(mask & BIT(i)))
+			continue;
+		con = readl(layer + 0x30);
+		dims = readl(layer + 0x38);
+		w = dims & 0xffff;
+		h = dims >> 16;
+		pitch = readl(layer + 0x44) & 0xffff;
+		pa = readl(layer + 0xf40);
+		len = (u64)pitch * h;
+		drm_info(dev, "%s L%d addr=%#llx con=%#x %ux%u pitch=%u\n",
+			 name, i, pa, con, w, h, pitch);
+
+		/* Only unflipped ARGB/RGBA memory layers with pixel alpha. */
+		if (!(con & BIT(8)) || (con & (BIT(9) | BIT(10) | GENMASK(29, 28))) ||
+		    (con & GENMASK(15, 13)) != BIT(13) ||
+		    !w || !h || w > width || h > height || pitch < w * 4 || pitch > stride ||
+		    pa < mem->start || pa + len - 1 > mem->end ||
+		    (pa < live + size && pa + len > live))
+			continue;
+
+		buf = ioremap_wc(pa, len);
+		if (!buf) {
+			drm_warn(dev, "cannot clear %s L%d\n", name, i);
+			continue;
+		}
+		memset_io(buf, 0, len);
+		wmb();
+		iounmap(buf);
+		drm_info(dev, "cleared %s L%d overlay (%llu bytes)\n", name, i, len);
+	}
+}
+
+static resource_size_t mt6785_scanout(struct drm_device *dev, const struct resource *mem,
+				      int width, int height, int stride, u64 size)
+{
+	void __iomem *ovl_2l = ioremap(0x14009000, 0x1000);
+	void __iomem *ovl0 = ioremap(0x14008000, 0x1000);
+	u64 live = 0;
+
+	if (ovl_2l && (readl(ovl_2l + 0x0c) & readl(ovl_2l + 0x2c) & BIT(0)))
+		live = readl(ovl_2l + 0xf40);
+	if (!live && ovl0 && (readl(ovl0 + 0x0c) & readl(ovl0 + 0x2c) & BIT(0)))
+		live = readl(ovl0 + 0xf40);
+
+	/* Recovery can scan out the very first page, cold boot the third buffer. */
+	if (live && live >= mem->start && PAGE_ALIGNED(live) && live + size - 1 <= mem->end) {
+		drm_info(dev, "using live MT6785 OVL scanout %#llx\n", live);
+		if (of_machine_is_compatible("realme,nashc")) {
+			mt6785_clear_overlays(dev, ovl_2l, "OVL_2L0", 2, mem, live,
+					      size, width, height, stride);
+			mt6785_clear_overlays(dev, ovl0, "OVL0", 4, mem, live,
+					      size, width, height, stride);
+		}
+	} else {
+		drm_warn(dev, "unknown MT6785 scanout %#llx, keeping firmware layout\n", live);
+		live = mem->start;
+	}
+	if (ovl_2l)
+		iounmap(ovl_2l);
+	if (ovl0)
+		iounmap(ovl0);
+	return live;
+}
 
 static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 							struct platform_device *pdev)
@@ -770,6 +900,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		iosys_map_set_vaddr(&sysfb->fb_addr, screen_base);
 	} else {
 		void __iomem *screen_base;
+		resource_size_t fb_start, fb_len;
 
 		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 		if (!res)
@@ -796,14 +927,22 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 			mem = res;
 		}
 
-		if (size > resource_size(mem)) {
+		fb_start = mem->start;
+		fb_len = resource_size(mem);
+
+		if (of_machine_is_compatible("mediatek,mt6785")) {
+			fb_start = mt6785_scanout(dev, mem, width, height, stride, size);
+			fb_len = mem->end - fb_start + 1;
+		}
+
+		if (size > fb_len) {
 			drm_err(dev,
 				"framebuffer size of %llu exceeds memory range %pr\n",
 				size, mem);
 			return ERR_PTR(-EINVAL);
 		}
 
-		screen_base = devm_ioremap_wc(&pdev->dev, mem->start, resource_size(mem));
+		screen_base = devm_ioremap_wc(&pdev->dev, fb_start, fb_len);
 		if (!screen_base)
 			return ERR_PTR(-ENOMEM);
 
@@ -821,9 +960,9 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	max_width = max_t(unsigned long, width, DRM_SHADOW_PLANE_MAX_WIDTH);
 	max_height = max_t(unsigned long, height, DRM_SHADOW_PLANE_MAX_HEIGHT);
 
-	dev->mode_config.min_width = width;
+	dev->mode_config.min_width = 1;
 	dev->mode_config.max_width = max_width;
-	dev->mode_config.min_height = height;
+	dev->mode_config.min_height = 1;
 	dev->mode_config.max_height = max_height;
 	dev->mode_config.preferred_depth = format->depth;
 	dev->mode_config.funcs = &simpledrm_mode_config_funcs;

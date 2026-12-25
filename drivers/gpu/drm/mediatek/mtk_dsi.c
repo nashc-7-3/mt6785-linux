@@ -15,6 +15,7 @@
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/units.h>
 
@@ -286,6 +287,7 @@ struct mtk_dsi {
 	int refcount;
 	bool enabled;
 	bool lanes_ready;
+	bool keep_boot_video;
 	u32 irq_data;
 	unsigned int irq_count;
 	wait_queue_head_t irq_wait_queue;
@@ -1287,6 +1289,9 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
 	dsi->lanes = device->lanes;
 	dsi->format = device->format;
 	dsi->mode_flags = device->mode_flags;
+	if (dsi->keep_boot_video)
+		return device->channel ? -EINVAL : 0;
+
 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
 	if (IS_ERR(dsi->next_bridge)) {
 		ret = PTR_ERR(dsi->next_bridge);
@@ -1315,6 +1320,9 @@ static int mtk_dsi_host_detach(struct mipi_dsi_host *host,
 			       struct mipi_dsi_device *device)
 {
 	struct mtk_dsi *dsi = host_to_dsi(host);
+
+	if (dsi->keep_boot_video)
+		return 0;
 
 	component_del(host->dev, &mtk_dsi_component_ops);
 	drm_bridge_remove(&dsi->bridge);
@@ -1618,6 +1626,25 @@ static ssize_t mtk_dsi_host_transfer_locked(struct mipi_dsi_host *host,
 	int ret, i;
 
 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
+	if (dsi->keep_boot_video) {
+		u32 start = readl(dsi->regs + DSI_START);
+		u32 ctrl = readl(dsi->regs + DSI_CON_CTRL);
+
+		/* MT6785 ddp_reg_dsi.h reserves COM_CTRL[1] (DSI_EN on
+		 * other hosts), and DSI_START[0] is a command trigger rather
+		 * than a persistent video-running flag. Never switch modes on
+		 * the firmware pipeline; issue bounded VM commands while video
+		 * mode is selected and neither reset is asserted.
+		 */
+		if (!(dsi_mode & MODE) || (ctrl & (DSI_RESET | DPHY_RESET)) ||
+		    !mtk_dsi_vm_cmd_can_send(dsi, msg)) {
+			dev_warn_ratelimited(dsi->dev,
+				"boot DSI rejected mode=%#x start=%#x ctrl=%#x type=%#x len=%zu\n",
+				dsi_mode, start, ctrl, msg->type, msg->tx_len);
+			return -EOPNOTSUPP;
+		}
+	}
+
 	if ((dsi_mode & MODE) && mtk_dsi_vm_cmd_can_send(dsi, msg))
 		return mtk_dsi_vm_cmd_send(dsi, msg);
 
@@ -1707,6 +1734,14 @@ static const struct mipi_dsi_host_ops mtk_dsi_ops = {
 	.transfer = mtk_dsi_host_transfer,
 };
 
+static void mtk_dsi_put_smi_common(void *data)
+{
+	struct platform_device *smi_pdev = data;
+
+	pm_runtime_put_sync(&smi_pdev->dev);
+	put_device(&smi_pdev->dev);
+}
+
 static int mtk_dsi_probe(struct platform_device *pdev)
 {
 	struct mtk_dsi *dsi;
@@ -1719,7 +1754,63 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	if (IS_ERR(dsi))
 		return PTR_ERR(dsi);
 
+	dsi->dev = dev;
 	dsi->driver_data = of_device_get_match_data(dev);
+	/*
+	 * LK keeps scanning out the simple framebuffer. Only the video-mode
+	 * packet engine is available to the panel, with polled completion.
+	 * Leave the D-PHY, IRQ and componentised DRM path alone.
+	 */
+	if (dsi->driver_data->vm_cmd_writes &&
+	    of_property_read_bool(dev->of_node, "mediatek,keep-boot-video")) {
+		struct device_node *smi_node;
+
+		smi_node = of_find_compatible_node(NULL, NULL,
+						   "mediatek,mt6785-smi-common");
+		if (smi_node && of_device_is_available(smi_node)) {
+			struct platform_device *smi_pdev;
+
+			smi_pdev = of_find_device_by_node(smi_node);
+			of_node_put(smi_node);
+			if (!smi_pdev)
+				return -EPROBE_DEFER;
+			if (!platform_get_drvdata(smi_pdev)) {
+				put_device(&smi_pdev->dev);
+				return -EPROBE_DEFER;
+			}
+			ret = pm_runtime_resume_and_get(&smi_pdev->dev);
+			if (ret < 0) {
+				put_device(&smi_pdev->dev);
+				return dev_err_probe(dev, ret,
+						     "failed to resume smi-common\n");
+			}
+			ret = devm_add_action_or_reset(dev,
+						       mtk_dsi_put_smi_common,
+						       smi_pdev);
+			if (ret)
+				return ret;
+		} else {
+			of_node_put(smi_node);
+		}
+
+		dsi->keep_boot_video = true;
+		dsi->engine_clk = devm_clk_get_enabled(dev, "engine");
+		if (IS_ERR(dsi->engine_clk))
+			return dev_err_probe(dev, PTR_ERR(dsi->engine_clk), "engine clock\n");
+		dsi->digital_clk = devm_clk_get_enabled(dev, "digital");
+		if (IS_ERR(dsi->digital_clk))
+			return dev_err_probe(dev, PTR_ERR(dsi->digital_clk), "digital clock\n");
+		dsi->regs = devm_platform_ioremap_resource(pdev, 0);
+		if (IS_ERR(dsi->regs))
+			return PTR_ERR(dsi->regs);
+		ret = devm_mutex_init(dev, &dsi->lock);
+		if (ret)
+			return ret;
+		dsi->host.ops = &mtk_dsi_ops;
+		dsi->host.dev = dev;
+		platform_set_drvdata(pdev, dsi);
+		return mipi_dsi_host_register(&dsi->host);
+	}
 
 	dsi->engine_clk = devm_clk_get(dev, "engine");
 	if (IS_ERR(dsi->engine_clk))
@@ -1782,7 +1873,8 @@ static void mtk_dsi_remove(struct platform_device *pdev)
 {
 	struct mtk_dsi *dsi = platform_get_drvdata(pdev);
 
-	mtk_output_dsi_disable(dsi);
+	if (!dsi->keep_boot_video)
+		mtk_output_dsi_disable(dsi);
 	mipi_dsi_host_unregister(&dsi->host);
 }
 

@@ -18,6 +18,8 @@
 
 #include "drm_sysfb_helper.h"
 
+static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_format);
+
 struct drm_display_mode drm_sysfb_mode(unsigned int width,
 				       unsigned int height,
 				       unsigned int width_mm,
@@ -128,6 +130,9 @@ size_t drm_sysfb_build_fourcc_list(struct drm_device *dev,
 	 */
 	static const u32 extra_fourccs[] = {
 		DRM_FORMAT_XRGB8888,
+		DRM_FORMAT_ABGR8888,
+		DRM_FORMAT_XBGR8888,
+		DRM_FORMAT_ARGB8888,
 	};
 	static const size_t extra_nfourccs = ARRAY_SIZE(extra_fourccs);
 
@@ -167,6 +172,11 @@ size_t drm_sysfb_build_fourcc_list(struct drm_device *dev,
 	for (i = 0; (i < extra_nfourccs) && (fourccs < fourccs_end); ++i) {
 		u32 fourcc = extra_fourccs[i];
 
+		if (fourcc != DRM_FORMAT_XRGB8888 &&
+		    (!native_nfourccs || !drm_sysfb_get_blit_func(native_fourccs[0], fourcc))) {
+			continue; /* skip formats without a blit path to native format */
+		}
+
 		if (is_listed_fourcc(fourccs_out, fourccs - fourccs_out, fourcc)) {
 			continue; /* skip duplicate and native entries */
 		} else if (fourccs == fourccs_end) {
@@ -200,8 +210,17 @@ static void drm_sysfb_memcpy(struct iosys_map *dst, const unsigned int *dst_pitc
 
 static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_format)
 {
-	if (src_format == dst_format) {
+	if (src_format == dst_format ||
+	    (src_format == DRM_FORMAT_ARGB8888 && dst_format == DRM_FORMAT_XRGB8888)) {
 		return drm_sysfb_memcpy;
+	} else if (src_format == DRM_FORMAT_ABGR8888 ||
+		   src_format == DRM_FORMAT_XBGR8888) {
+		switch (dst_format) {
+		case DRM_FORMAT_XRGB8888:
+			return drm_fb_xrgb8888_to_xbgr8888;
+		case DRM_FORMAT_ARGB8888:
+			return drm_fb_xrgb8888_to_abgr8888;
+		}
 	} else if (src_format == DRM_FORMAT_XRGB8888) {
 		switch (dst_format) {
 		case DRM_FORMAT_RGB565:
