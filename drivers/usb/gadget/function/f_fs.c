@@ -21,6 +21,7 @@
 #include <linux/pagemap.h>
 #include <linux/export.h>
 #include <linux/fs_parser.h>
+#include <linux/fsnotify.h>
 #include <linux/hid.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -1985,6 +1986,8 @@ static int ffs_sb_create_file(struct super_block *sb, const char *name,
 	}
 
 	d_make_persistent(dentry, inode);
+	/* FunctionFS creates these nodes itself, outside vfs_create(). */
+	fsnotify_create(d_inode(sb->s_root), dentry);
 
 	simple_done_creating(dentry);
 	return 0;

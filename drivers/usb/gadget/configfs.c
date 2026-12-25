@@ -273,6 +273,7 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 {
 	struct gadget_info *gi = to_gadget_info(item);
 	char *name;
+	bool android_unbind;
 	int ret;
 
 	if (strlen(page) < len)
@@ -286,8 +287,12 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 
 	mutex_lock(&gi->lock);
 
-	if (!strlen(name)) {
-		ret = unregister_gadget(gi);
+	/* Android clears UDC even when the first function is still pending. */
+	android_unbind = IS_ENABLED(CONFIG_USB_CONFIGFS_ANDROID_UNBIND) &&
+			 !strcmp(name, "none");
+	if (!*name || android_unbind) {
+		ret = android_unbind && !gi->composite.gadget_driver.udc_name ?
+			0 : unregister_gadget(gi);
 		if (ret)
 			goto err;
 		kfree(name);

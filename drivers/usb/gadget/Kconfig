@@ -237,6 +237,15 @@ config USB_CONFIGFS
 	  appropriate symbolic links.
 	  For more information see Documentation/usb/gadget_configfs.rst.
 
+config USB_CONFIGFS_ANDROID_UNBIND
+	bool "Accept Android's 'none' UDC disconnect request"
+	depends on USB_CONFIGFS
+	help
+	  Android init, recovery and the USB gadget HAL write 'none' to
+	  the UDC attribute before switching functions. Treat it as an
+	  idempotent disconnect instead of a controller name. The standard
+	  empty-name disconnect is still available.
+
 config USB_CONFIGFS_SERIAL
 	bool "Generic serial bulk in/out"
 	depends on USB_CONFIGFS
