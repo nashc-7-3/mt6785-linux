@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Realme RMX3085 F.12. Common MTKAIF pins and AFE clocks follow
+ * mt6785-xiaomi-rosemary-audio.dtsi, checked against the stock boot DT.
+ * Jack, digital speaker wiring and mic configuration are board specific.
+ */
+
+&pmic {
+	accdet: accdet {
+		compatible = "mediatek,mt6359-accdet";
+		mediatek,mic-vol = <8>;
+		mediatek,mic-mode = <2>;
+		mediatek,plugout-debounce = <1>;
+		mediatek,eint-use-ap = <0>;
+		mediatek,eint-use-ext-res = <0>;
+		/* Mainline supports hardware EINT detection, not vendor moisture mode 5. */
+		mediatek,eint-detect-mode = <4>;
+		mediatek,eint-trig-mode = <0>;
+		mediatek,key-mode = <0>;
+		mediatek,pwm-deb-setting = <0x500 0x500 1 0x1f0
+					    0x2000 0x800 0x2000 0x44
+					    0 7 5 9 9 13 14>;
+		mediatek,three-key-thr = <0 74 164 300>;
+		mediatek,four-key-thr = <0 58 121 192 400>;
+	};
+};
+
+/* F.12 odm/etc/audio/test_path/common/mixer_paths.xml selects DCC. */
+&mt6359codec {
+	mediatek,mic-type-0 = <3>;
+	mediatek,mic-type-1 = <3>;
+	mediatek,mic-type-2 = <3>;
+};
+
+/* F.12 describes two address straps for the mono speaker amplifier. */
+&nashc_i2c6 {
+	status = "okay";
+	clock-frequency = <100000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c6_pins>;
+
+	spk_amp: amplifier@34 {
+		compatible = "realme,rmx3085-aw88264";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&pio 24 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&pio {
+	i2c6_pins: i2c6-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO45__FUNC_SCL6>,
+				 <PINMUX_GPIO46__FUNC_SDA6>;
+			bias-pull-up;
+			input-enable;
+		};
+	};
+
+	aud_default_pins: aud-default-pins {
+		pins-clk-mosi {
+			pinmux = <PINMUX_GPIO189__FUNC_AUD_CLK_MOSI>,
+				 <PINMUX_GPIO190__FUNC_AUD_SYNC_MOSI>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+		pins-dat-mosi {
+			pinmux = <PINMUX_GPIO191__FUNC_AUD_DAT_MOSI0>,
+				 <PINMUX_GPIO192__FUNC_AUD_DAT_MOSI1>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+		pins-dat-miso {
+			pinmux = <PINMUX_GPIO193__FUNC_AUD_DAT_MISO0>,
+				 <PINMUX_GPIO194__FUNC_AUD_DAT_MISO1>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+		pins-i2s3 {
+			pinmux = <PINMUX_GPIO31__FUNC_I2S3_BCK>,
+				 <PINMUX_GPIO32__FUNC_I2S3_LRCK>,
+				 <PINMUX_GPIO34__FUNC_I2S3_DO>;
+		};
+	};
+
+	aud_clk_mosi_off: aud-clk-mosi-off-pins {
+		pins-cmd0-dat {
+			pinmux = <PINMUX_GPIO189__FUNC_GPIO189>;
+			input-enable;
+			bias-pull-down;
+		};
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO190__FUNC_GPIO190>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_clk_mosi_on: aud-clk-mosi-on-pins {
+		pins-cmd0-dat {
+			pinmux = <PINMUX_GPIO189__FUNC_AUD_CLK_MOSI>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO190__FUNC_AUD_SYNC_MOSI>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_mosi_off: aud-dat-mosi-off-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO191__FUNC_GPIO191>;
+			input-enable;
+			bias-pull-down;
+		};
+		pins-cmd2-dat {
+			pinmux = <PINMUX_GPIO192__FUNC_GPIO192>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_dat_mosi_on: aud-dat-mosi-on-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO191__FUNC_AUD_DAT_MOSI0>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+		pins-cmd2-dat {
+			pinmux = <PINMUX_GPIO192__FUNC_AUD_DAT_MOSI1>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_miso_off: aud-dat-miso-off-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO193__FUNC_GPIO193>;
+			input-enable;
+			bias-pull-down;
+		};
+		pins-cmd2-dat {
+			pinmux = <PINMUX_GPIO194__FUNC_GPIO194>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_dat_miso_on: aud-dat-miso-on-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO193__FUNC_AUD_DAT_MISO0>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+		pins-cmd2-dat {
+			pinmux = <PINMUX_GPIO194__FUNC_AUD_DAT_MISO1>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	vow_dat_miso_off: vow-dat-miso-off-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO193__FUNC_GPIO193>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	vow_dat_miso_on: vow-dat-miso-on-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO193__FUNC_VOW_DAT_MISO>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	vow_clk_miso_off: vow-clk-miso-off-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO194__FUNC_GPIO194>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	vow_clk_miso_on: vow-clk-miso-on-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO194__FUNC_VOW_CLK_MISO>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_mosi_ch34_off: aud-dat-mosi-ch34-off-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO143__FUNC_GPIO143>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_dat_mosi_ch34_on: aud-dat-mosi-ch34-on-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO143__FUNC_AUD_DAT_MOSI2>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_miso_ch34_off: aud-dat-miso-ch34-off-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO146__FUNC_GPIO146>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_dat_miso_ch34_on: aud-dat-miso-ch34-on-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO146__FUNC_AUD_DAT_MISO2>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_gpio_i2s0_off: aud-gpio-i2s0-off-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO33__FUNC_GPIO33>;
+		};
+	};
+
+	aud_gpio_i2s0_on: aud-gpio-i2s0-on-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO33__FUNC_I2S0_DI>;
+		};
+	};
+
+	aud_gpio_i2s3_off: aud-gpio-i2s3-off-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO31__FUNC_GPIO31>,
+				 <PINMUX_GPIO32__FUNC_GPIO32>,
+				 <PINMUX_GPIO34__FUNC_GPIO34>;
+		};
+	};
+
+	aud_gpio_i2s3_on: aud-gpio-i2s3-on-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO31__FUNC_I2S3_BCK>,
+				 <PINMUX_GPIO32__FUNC_I2S3_LRCK>,
+				 <PINMUX_GPIO34__FUNC_I2S3_DO>;
+		};
+	};
+};
+
+&audsys {
+	afe: audio-controller {
+		compatible = "mediatek,mt6785-audio";
+		interrupts = <GIC_SPI 184 IRQ_TYPE_LEVEL_LOW>;
+		resets = <&watchdog MT6785_TOPRGU_AUDIO_RST>;
+		reset-names = "audiosys";
+		mediatek,apmixedsys = <&apmixedsys>;
+		mediatek,infracfg = <&infracfg>;
+		mediatek,topckgen = <&topckgen>;
+		power-domains = <&spm MT6785_POWER_DOMAIN_AUDIO>;
+		#sound-dai-cells = <0>;
+
+		/*
+		 * Mainline pinctrl_select_state() unclaims every pin from the
+		 * previous state on the same pinctrl handle, so toggling
+		 * separate aud_clk/dat_mosi/dat_miso/i2s3 states releases the
+		 * other pins (leaving GPIO189-192 unclaimed during playback).
+		 * Hold all active RMX3085 audio pins in "default" instead.
+		 */
+		pinctrl-names = "default";
+		pinctrl-0 = <&aud_default_pins>;
+
+		clocks = <&audsys CLK_AUD_AFE>,
+			 <&audsys CLK_AUD_TML>,
+			 <&audsys CLK_AUD_22M>,
+			 <&audsys CLK_AUD_24M>,
+			 <&audsys CLK_AUD_APLL_TUNER>,
+			 <&audsys CLK_AUD_APLL2_TUNER>,
+			 <&audsys CLK_AUD_NLE>,
+			 <&audsys CLK_AUD_TDM>,
+			 <&audsys CLK_AUD_DAC>,
+			 <&audsys CLK_AUD_DAC_PREDIS>,
+			 <&audsys CLK_AUD_ADC>,
+			 <&audsys CLK_AUD_3RD_DAC>,
+			 <&audsys CLK_AUD_3RD_DAC_PREDIS>,
+			 <&audsys CLK_AUD_ADDA6_ADC>,
+			 <&infracfg CLK_INFRA_AUDIO>,
+			 <&infracfg CLK_INFRA_AUDIO_26M>,
+			 <&topckgen CLK_TOP_AUDIO>,
+			 <&topckgen CLK_TOP_AUDIO_INTBUS>,
+			 <&topckgen CLK_TOP_AUDIO1>,
+			 <&apmixedsys CLK_APMIXED_APLL1>,
+			 <&topckgen CLK_TOP_AUDIO2>,
+			 <&apmixedsys CLK_APMIXED_APLL2>,
+			 <&topckgen CLK_TOP_AUDIO_ENG1>,
+			 <&topckgen CLK_TOP_APLL1_D4>,
+			 <&topckgen CLK_TOP_AUDIO_ENG2>,
+			 <&topckgen CLK_TOP_APLL2_D4>,
+			 <&topckgen CLK_TOP_AUDIO_HIRES>,
+			 <&topckgen CLK_TOP_APLL_I2S0>,
+			 <&topckgen CLK_TOP_APLL_I2S1>,
+			 <&topckgen CLK_TOP_APLL_I2S2>,
+			 <&topckgen CLK_TOP_APLL_I2S3>,
+			 <&topckgen CLK_TOP_APLL_I2S4>,
+			 <&topckgen CLK_TOP_APLL_I2S5>,
+			 <&topckgen CLK_TOP_APLL12_DIV0>,
+			 <&topckgen CLK_TOP_APLL12_DIV1>,
+			 <&topckgen CLK_TOP_APLL12_DIV2>,
+			 <&topckgen CLK_TOP_APLL12_DIV3>,
+			 <&topckgen CLK_TOP_APLL12_DIV4>,
+			 <&topckgen CLK_TOP_APLL12_DIVB>,
+			 <&topckgen CLK_TOP_APLL12_DIV5>,
+			 <&infracfg CLK_INFRA_AUDIO_26M>,
+			 <&clk26m>,
+			 <&topckgen CLK_TOP_MAINPLL_D2_D4>;
+		clock-names = "aud_afe", "aud_tml", "aud_22m", "aud_24m",
+			      "aud_apll_tuner", "aud_apll2_tuner", "aud_nle",
+			      "aud_tdm", "aud_dac", "aud_dac_predis", "aud_adc",
+			      "aud_3rd_dac", "aud_3rd_dac_predis",
+			      "aud_adda6_adc",
+			      "infra_audio", "infra_audio_26m",
+			      "top_audio", "top_audio_intbus", "top_audio1",
+			      "apll1", "top_audio2", "apll2",
+			      "top_audio_eng1", "apll1_d4",
+			      "top_audio_eng2", "apll2_d4", "top_audio_hires",
+			      "top_apll_i2s0", "top_apll_i2s1", "top_apll_i2s2",
+			      "top_apll_i2s3", "top_apll_i2s4", "top_apll_i2s5",
+			      "top_apll12_div0", "top_apll12_div1",
+			      "top_apll12_div2", "top_apll12_div3",
+			      "top_apll12_div4", "top_apll12_divb",
+			      "top_apll12_div5", "mtkaif_26m_clk", "clk26m",
+			      "mainpll_d2_d4";
+	};
+};
+
+&mt6359_vaud18_ldo_reg {
+	regulator-always-on;
+};
+
+&mt6359_vbif28_ldo_reg {
+	regulator-always-on;
+};
+
+&{/} {
+	sound: sound {
+		compatible = "mediatek,mt6785-mt6359-sound";
+		model = "Realme 8";
+		mediatek,platform = <&afe>;
+		mediatek,accdet = <&accdet>;
+		mediatek,speaker-codec = <&spk_amp>;
+	};
+};

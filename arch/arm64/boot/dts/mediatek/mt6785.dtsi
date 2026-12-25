@@ -2189,6 +2189,14 @@
 						remote-endpoint = <&ov64b40_out>;
 					};
 				};
+
+				port@4 {
+					reg = <4>;
+
+					seninf1_out2: endpoint {
+						remote-endpoint = <&camsv2_in>;
+					};
+				};
 			};
 		};
 
@@ -2220,6 +2228,26 @@
 			port {
 				camsv1_in: endpoint {
 					remote-endpoint = <&seninf1_out>;
+				};
+			};
+		};
+
+		camsv2: capture@1a051000 {
+			compatible = "mediatek,mt6785-camsv";
+			reg = <0 0x1a051000 0 0x1000>;
+			mediatek,cam = <&cam>;
+			interrupts = <GIC_SPI 280 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&camsys CLK_CAM_SV1>, <&camsys CLK_CAM_MAIN>,
+				 <&camsys CLK_CAM_TG>, <&camsys CLK_CAM_GALS>;
+			clock-names = "sv", "main", "tg", "gals";
+			iommus = <&iommu M4U_PORT_CAM_SOC1>,
+				 <&iommu M4U_PORT_CAM_SOCO>;
+			power-domains = <&spm MT6785_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			port {
+				camsv2_in: endpoint {
+					remote-endpoint = <&seninf1_out2>;
 				};
 			};
 		};
