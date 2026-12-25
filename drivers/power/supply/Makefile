@@ -136,4 +136,4 @@ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
 obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
 obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
-obj-$(CONFIG_MT6359_GAUGE)	+= mt6359_gauge.o
+obj-$(CONFIG_MT6359_GAUGE)	+= mt6359_gauge.o oplus_bq27541_ro.o

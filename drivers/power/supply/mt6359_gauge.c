@@ -44,6 +44,7 @@
 #include <linux/regmap.h>
 
 #include "mt6359_gauge_calc.h"
+#include "oplus_bq27541_ro.h"
 
 /*
  * Two counters live in the gauge, and they are not the same register pair:
@@ -304,8 +305,56 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 				     union power_supply_propval *val)
 {
 	struct mt6359_gauge *g = power_supply_get_drvdata(psy);
+	struct oplus_bq27541_data bq;
 	long long car, raw_cur = 0;
 	int ret;
+
+	if (!oplus_bq27541_ro_read(&bq)) {
+		switch (psp) {
+		case POWER_SUPPLY_PROP_STATUS:
+			if (power_supply_am_i_supplied(psy) > 0) {
+				ret = power_supply_get_property_from_supplier(psy,
+							POWER_SUPPLY_PROP_STATUS, val);
+				if (ret || val->intval == POWER_SUPPLY_STATUS_UNKNOWN)
+					val->intval = bq.curr_ua > 20000 ?
+						POWER_SUPPLY_STATUS_CHARGING :
+						POWER_SUPPLY_STATUS_NOT_CHARGING;
+			} else {
+				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+			}
+			return 0;
+		case POWER_SUPPLY_PROP_CAPACITY:
+			val->intval = bq.soc;
+			return 0;
+		case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+			val->intval = bq.volt_uv;
+			return 0;
+		case POWER_SUPPLY_PROP_CURRENT_NOW:
+		case POWER_SUPPLY_PROP_CURRENT_AVG:
+			val->intval = bq.curr_ua;
+			return 0;
+		case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+			if (bq.rm_valid) {
+				val->intval = bq.rm_uah;
+				return 0;
+			}
+			break;
+		case POWER_SUPPLY_PROP_CHARGE_FULL:
+			if (bq.fcc_valid) {
+				val->intval = bq.fcc_uah;
+				return 0;
+			}
+			break;
+		case POWER_SUPPLY_PROP_TEMP:
+			if (bq.temp_valid) {
+				val->intval = bq.temp_dc;
+				return 0;
+			}
+			break;
+		default:
+			break;
+		}
+	}
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -337,9 +386,17 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 			else if (ua > 20000)
 				val->intval = POWER_SUPPLY_STATUS_CHARGING;
-			else if (power_supply_am_i_supplied(psy))
-				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
-			else
+			else if (power_supply_am_i_supplied(psy) > 0) {
+				/*
+				 * Below the current noise floor, use the charger
+				 * state. Keep a conservative default if it is
+				 * unavailable.
+				 */
+				ret = power_supply_get_property_from_supplier(psy,
+							POWER_SUPPLY_PROP_STATUS, val);
+				if (ret || val->intval == POWER_SUPPLY_STATUS_UNKNOWN)
+					val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+			} else
 				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		}
 		return 0;
@@ -358,7 +415,7 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 		if (ret)
 			return ret;
 		val->intval = g->base_uah +
-			      mt6359_car_to_uah(car - g->base_car, MT6359_R_FG_NOMINAL);
+			      mt6359_car_to_uah(car, MT6359_R_FG_NOMINAL) - g->base_car;
 		if (val->intval < 0)
 			val->intval = 0;
 		return 0;
@@ -560,15 +617,19 @@ static void mt6359_gauge_maybe_reanchor(struct mt6359_gauge *g)
 		return;
 	}
 	/*
-	 * The second anchor source, for the boot when the chosen-node value is absent: the
-	 * PMIC's own hardware-latched power-on OCV (MT6359_AUXADC_ADC19, 0x10aa, low 15
-	 * bits plus a ready flag in bit 15 - the register the vendor takes in
-	 * read_hw_ocv_6359_power_on(), mt6359_gauge.c:1199-1224). Its millivolt conversion
-	 * needs the vendor's REG_to_MV_value() reference and divider, which are in no source
-	 * in this repository, so it is used only when the chosen value is missing and its
-	 * raw value is logged with the anchor.
+	 * Prefer live VBAT when resting: chosen atag,fg_swocv_v is frozen at
+	 * boot time, so re-anchoring to it pins SOC back to the boot % every
+	 * 180 s even after charging or discharging.
 	 */
-	if (mt6359_gauge_chosen_ocv_uV(g->dev, &ocv_uv)) {
+	ocv_uv = 0;
+	if (g->vbat) {
+		int vbat_mv = 0;
+
+		if (!iio_read_channel_processed(g->vbat, &vbat_mv) &&
+		    vbat_mv >= 2800 && vbat_mv <= 4600)
+			ocv_uv = (long long)vbat_mv * 1000LL;
+	}
+	if (!ocv_uv && mt6359_gauge_chosen_ocv_uV(g->dev, &ocv_uv)) {
 		unsigned int hw_ocv = 0;
 
 		if (regmap_read(g->regmap, 0x10aa, &hw_ocv) || !((hw_ocv >> 15) & 1)) {
@@ -585,7 +646,7 @@ static void mt6359_gauge_maybe_reanchor(struct mt6359_gauge *g)
 		return;
 	if (mt6359_gauge_read_car(g, &car))
 		return;
-	g->base_car = car;
+	g->base_car = mt6359_car_to_uah(car, MT6359_R_FG_NOMINAL);
 	g->base_uah = (long long)cap * g->charge_full_uah / 100;
 	g->anchored = true;
 	g->rest_since_ms = ktime_to_ms(ktime_get_boottime());
