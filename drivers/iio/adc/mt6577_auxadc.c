@@ -64,7 +64,8 @@ static const struct mtk_auxadc_compatible mt6765_compat = {
 		.type = IIO_VOLTAGE,				    \
 		.indexed = 1,					    \
 		.channel = (idx),				    \
-		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED), \
+		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED) | \
+				      BIT(IIO_CHAN_INFO_RAW),	    \
 }
 
 static const struct iio_chan_spec mt6577_auxadc_iio_channels[] = {
@@ -189,6 +190,7 @@ static int mt6577_auxadc_read_raw(struct iio_dev *indio_dev,
 	struct mt6577_auxadc_device *adc_dev = iio_priv(indio_dev);
 
 	switch (info) {
+	case IIO_CHAN_INFO_RAW:
 	case IIO_CHAN_INFO_PROCESSED:
 		*val = mt6577_auxadc_read(indio_dev, chan);
 		if (*val < 0) {
@@ -200,8 +202,10 @@ static int mt6577_auxadc_read_raw(struct iio_dev *indio_dev,
 		if (adc_dev->dev_comp->sample_data_cali)
 			*val = mt_auxadc_get_cali_data(*val, true);
 
-		/* Convert adc raw data to voltage: 0 - 1500 mV */
-		*val = *val * VOLTAGE_FULL_RANGE / AUXADC_PRECISE;
+		if (info == IIO_CHAN_INFO_PROCESSED) {
+			/* Convert adc raw data to voltage: 0 - 1500 mV */
+			*val = *val * VOLTAGE_FULL_RANGE / AUXADC_PRECISE;
+		}
 
 		return IIO_VAL_INT;
 

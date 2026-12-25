@@ -981,13 +981,60 @@ static const struct of_device_id mt6785_pinctrl_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt6785_pinctrl_of_match);
 
+/* MD1 asks for the boot-time RF straps and SIM detect levels. Reading DI
+ * through pinctrl avoids requesting or remuxing pins shared with the modem.
+ * Only boards listing these inputs expose the read-only attribute. */
+static ssize_t modem_inputs_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct mtk_pinctrl *hw = dev_get_drvdata(dev);
+	u32 pins[6];
+	int i, level, len = 0;
+
+	if (of_property_read_u32_array(dev->of_node, "mediatek,modem-inputs",
+				       pins, ARRAY_SIZE(pins)))
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(pins); i++) {
+		if (pins[i] >= hw->soc->npins)
+			return -EINVAL;
+		if (mtk_hw_get_value(hw, &hw->soc->pins[pins[i]], PINCTRL_PIN_REG_DI,
+				     &level))
+			level = -1;
+		len += sysfs_emit_at(buf, len, "%u %d\n", pins[i], level);
+	}
+	return len;
+}
+static DEVICE_ATTR_RO(modem_inputs);
+
+static struct attribute *mt6785_modem_attrs[] = {
+	&dev_attr_modem_inputs.attr,
+	NULL,
+};
+
+static const struct attribute_group mt6785_modem_group = {
+	.attrs = mt6785_modem_attrs,
+};
+
+static int mt6785_pinctrl_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	int ret = mtk_paris_pinctrl_probe(pdev);
+
+	if (ret)
+		return ret;
+	if (of_property_count_u32_elems(dev->of_node, "mediatek,modem-inputs") == 6 &&
+	    devm_device_add_group(dev, &mt6785_modem_group))
+		dev_warn(dev, "modem input levels unavailable\n");
+	return 0;
+}
+
 static struct platform_driver mt6785_pinctrl_driver = {
 	.driver = {
 		.name = "mt6785-pinctrl",
 		.of_match_table = mt6785_pinctrl_of_match,
 		.pm = pm_sleep_ptr(&mtk_paris_pinctrl_pm_ops),
 	},
-	.probe = mtk_paris_pinctrl_probe,
+	.probe = mt6785_pinctrl_probe,
 };
 
 static int __init mt6785_pinctrl_init(void)

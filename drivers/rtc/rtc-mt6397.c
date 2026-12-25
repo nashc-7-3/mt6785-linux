@@ -4,13 +4,16 @@
 * Author: Tianping.Fang <tianping.fang@mediatek.com>
 */
 
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/mfd/mt6359/registers.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 #include <linux/mfd/mt6397/rtc.h>
@@ -299,6 +302,140 @@ static int mtk_rtc_reboot_mode_write(struct reboot_mode_driver *reboot,
 	return ret;
 }
 
+/* MT6785/MT6359 register definitions from the RMX3085 upmu_hw.h. */
+#define MT6359_TOP_TMA_KEY	0x03a8
+#define MT6359_SCK_TOP_CKPDN_CON0_CLR	0x0518
+#define MT6359_RTC_EOSC32_CK_PDN	BIT(2)
+#define MT6359_DCXO_CW02		0x0790
+#define MT6359_XO_EN32K_MAN	BIT(0)
+#define MT6359_PPCCTL0		0x0a08
+#define MT6359_PWRHOLD		BIT(0)
+#define MT6359_PSEQ_ELR1	0x0a56
+#define MT6359_SDN_DLY_ENB	BIT(8)
+#define MT6359_BBPU_RELOAD	BIT(5)
+#define MT6359_BBPU_CLR		BIT(1)
+#define MT6359_BBPU_PWREN	BIT(0)
+#define MT6359_LPSD_CLEAR_TIMEOUT_US	500000
+
+/* RMX3085 F.12 uses the LPSD sequence in drivers/mfd/mt6358-misc.c.
+ * PWRAP polls with sleeping delays, so run in the blocking power-off
+ * chain after device_shutdown(), never in the atomic PSCI callback.
+ */
+static int mt6359_lpsd_poweroff(struct mt6397_rtc *rtc)
+{
+	struct regmap *map = rtc->regmap;
+	struct device *dev = rtc->rtc_dev->dev.parent;
+	u32 val;
+	int ret, relock;
+
+	guard(mutex)(&rtc->lock);
+	/* The PMIC regmap uses absolute addresses. F.12 sets dcxo-switch
+	 * on mt6359-misc. Match the oscillator preparation in MediaTek's
+	 * mt6358_misc_shutdown() before issuing the LPSD request.
+	 */
+	if (of_machine_is_compatible("realme,nashc")) {
+		ret = regmap_write(map, MT6359_SCK_TOP_CKPDN_CON0_CLR,
+				   MT6359_RTC_EOSC32_CK_PDN);
+		if (!ret)
+			ret = regmap_clear_bits(map, MT6359_DCXO_CW02,
+						MT6359_XO_EN32K_MAN);
+		if (ret) {
+			dev_err(dev, "MT6359 LPSD oscillator setup failed: %d\n", ret);
+			return ret;
+		}
+	}
+	ret = regmap_read(map, MT6359_RTC_PDN1, &val);
+	if (ret) {
+		dev_err(dev, "MT6359 LPSD power-off failed at PDN1 read: %d\n", ret);
+		return ret;
+	}
+	/* Disable exported 32 kHz only when no external user holds it. */
+	if (!(val & GENMASK(12, 8))) {
+		ret = regmap_set_bits(map, MT6359_RTC_CON, BIT(5));
+		if (ret) {
+			dev_err(dev, "MT6359 LPSD power-off failed at 32 kHz disable: %d\n", ret);
+			return ret;
+		}
+		ret = mtk_rtc_write_trigger(rtc);
+		if (ret) {
+			dev_err(dev, "MT6359 LPSD power-off failed at 32 kHz trigger: %d\n", ret);
+			return ret;
+		}
+	}
+
+	ret = regmap_write(map, MT6359_RTC_BBPU,
+			   RTC_BBPU_KEY | MT6359_BBPU_CLR | MT6359_BBPU_PWREN);
+	if (ret) {
+		dev_err(dev, "MT6359 LPSD power-off failed at BBPU clear: %d\n", ret);
+		return ret;
+	}
+	ret = regmap_write(map, MT6359_RTC_AL_MASK, RTC_AL_MASK_DOW);
+	if (ret) {
+		dev_err(dev, "MT6359 LPSD power-off failed at alarm mask: %d\n", ret);
+		return ret;
+	}
+	ret = mtk_rtc_write_trigger(rtc);
+	if (ret) {
+		dev_err(dev, "MT6359 LPSD power-off failed at BBPU trigger: %d\n", ret);
+		return ret;
+	}
+	ret = regmap_read_poll_timeout(map, MT6359_RTC_BBPU, val,
+				       !(val & MT6359_BBPU_CLR),
+				       MTK_RTC_POLL_DELAY_US, MT6359_LPSD_CLEAR_TIMEOUT_US);
+	if (ret && ret != -ETIMEDOUT) {
+		dev_err(dev, "MT6359 LPSD power-off failed waiting for BBPU clear: %d\n", ret);
+		return ret;
+	}
+	/* F.12 continues to reload the RTC and release power hold when the
+	 * alarm-clear bit stays set after a successful write trigger.
+	 */
+	if (ret == -ETIMEDOUT)
+		dev_warn(dev, "MT6359 LPSD BBPU clear timed out, continuing power-off\n");
+	ret = regmap_set_bits(map, MT6359_RTC_BBPU,
+			       RTC_BBPU_KEY | MT6359_BBPU_RELOAD);
+	if (ret) {
+		dev_err(dev, "MT6359 LPSD power-off failed at BBPU reload: %d\n", ret);
+		return ret;
+	}
+	ret = mtk_rtc_write_trigger(rtc);
+	if (ret) {
+		dev_err(dev, "MT6359 LPSD power-off failed at reload trigger: %d\n", ret);
+		return ret;
+	}
+
+	dev_info(dev, "MT6359 LPSD RTC ready, clearing power hold\n");
+	ret = regmap_write(map, MT6359_TOP_TMA_KEY, 0x9ca7);
+	if (ret) {
+		dev_err(dev, "MT6359 LPSD power-off failed unlocking PWRHOLD: %d\n", ret);
+		return ret;
+	}
+	ret = regmap_clear_bits(map, MT6359_PSEQ_ELR1, MT6359_SDN_DLY_ENB);
+	relock = regmap_write(map, MT6359_TOP_TMA_KEY, 0);
+	if (ret || relock) {
+		dev_err(dev, "MT6359 LPSD power-off failed clearing shutdown delay: %d/%d\n",
+			ret, relock);
+		return ret ?: relock;
+	}
+
+	ret = regmap_clear_bits(map, MT6359_PPCCTL0, MT6359_PWRHOLD);
+	if (ret)
+		dev_err(dev, "MT6359 LPSD power-off failed clearing PWRHOLD: %d\n", ret);
+	return ret;
+}
+
+static int mt6359_poweroff_prepare(struct sys_off_data *data)
+{
+	struct mt6397_rtc *rtc = data->cb_data;
+	int ret;
+
+	dev_info(data->dev, "MT6359 LPSD power-off requested\n");
+	ret = mt6359_lpsd_poweroff(rtc);
+	if (!ret)
+		msleep(1000);
+	dev_warn(data->dev, "MT6359 still powered (%d), falling back to firmware\n", ret);
+	return NOTIFY_DONE;
+}
+
 static int mtk_rtc_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -342,6 +479,16 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	}
 
 	device_init_wakeup(&pdev->dev, true);
+
+	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6359-rtc") &&
+	    of_device_is_system_power_controller(pdev->dev.of_node)) {
+		ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
+						    SYS_OFF_PRIO_LOW, mt6359_poweroff_prepare, rtc);
+		if (ret)
+			dev_warn(&pdev->dev, "LPSD power-off registration failed: %d\n", ret);
+		else
+			dev_info(&pdev->dev, "MT6359 LPSD power-off registered\n");
+	}
 
 	if (IS_REACHABLE(CONFIG_REBOOT_MODE)) {
 		rtc->reboot.dev = &pdev->dev;
