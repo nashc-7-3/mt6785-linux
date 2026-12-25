@@ -1949,6 +1949,9 @@ int btif_raise_wak_signal(struct _mtk_btif_ *p_btif)
 	int i_ret = 0;
 	struct _MTK_BTIF_INFO_STR_ *p_btif_info = p_btif->p_btif_info;
 
+	/* Ensure BTIF and APDMA clocks are enabled when waking from deep-idle (e.g. s2idle resume). */
+	btif_exit_dpidle(p_btif);
+
 #if MTK_BTIF_ENABLE_CLK_REF_COUNTER
 	hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_ENABLE);
 #endif

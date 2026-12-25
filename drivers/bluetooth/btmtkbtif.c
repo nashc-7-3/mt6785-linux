@@ -21,6 +21,7 @@
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/skbuff.h>
@@ -64,6 +65,8 @@
 
 struct btmtkbtif_data {
 	struct hci_dev *hdev;
+	struct notifier_block wmt_nb;
+	struct device *dev;
 
 	/* Serialises STP sends: the STP layer expects whole frames. */
 	struct mutex tx_mutex;
@@ -342,7 +345,7 @@ static int btmtkbtif_rx_kthread(void *data)
 		if (!btdev->bt_on)
 			continue;
 
-		while (!mtk_wcn_stp_is_rxqueue_empty(BT_TASK_INDX)) {
+		while (!kthread_should_stop() && !mtk_wcn_stp_is_rxqueue_empty(BT_TASK_INDX)) {
 			int cnt;
 
 			/*
@@ -490,22 +493,10 @@ static int btmtkbtif_send(struct hci_dev *hdev, struct sk_buff *skb)
 	return btmtkbtif_send_frame(hdev, skb);
 }
 
-static int btmtkbtif_probe(struct platform_device *pdev)
+static int btmtkbtif_register_hci(struct btmtkbtif_data *btdev)
 {
-	struct btmtkbtif_data *btdev;
 	struct hci_dev *hdev;
 	int err;
-
-	btdev = devm_kzalloc(&pdev->dev, sizeof(*btdev), GFP_KERNEL);
-	if (!btdev)
-		return -ENOMEM;
-
-	btdev->rx_buf = devm_kzalloc(&pdev->dev, BTMTKBTIF_RX_SIZE, GFP_KERNEL);
-	if (!btdev->rx_buf)
-		return -ENOMEM;
-
-	mutex_init(&btdev->tx_mutex);
-	init_waitqueue_head(&btdev->rx_wait);
 
 	hdev = hci_alloc_dev();
 	if (!hdev)
@@ -522,81 +513,76 @@ static int btmtkbtif_probe(struct platform_device *pdev)
 
 	btdev->hdev = hdev;
 	hci_set_drvdata(hdev, btdev);
-	SET_HCIDEV_DEV(hdev, &pdev->dev);
-
-	err = hci_register_dev(hdev);
-	if (err < 0) {
-		bt_dev_err(hdev, "hci_register_dev failed (%d)", err);
-		hci_free_dev(hdev);
-		return err;
-	}
-
-	platform_set_drvdata(pdev, btdev);
+	SET_HCIDEV_DEV(hdev, btdev->dev);
+	/* HCI can queue the first power-on inside hci_register_dev(). */
 	WRITE_ONCE(btmtkbtif_active, btdev);
 
 	err = mtk_wcn_stp_register_event_cb(BT_TASK_INDX, btmtkbtif_rx_cb);
+	if (!err)
+		err = hci_register_dev(hdev);
 	if (err) {
-		bt_dev_err(hdev, "cannot register the STP RX callback (%d)", err);
+		dev_err(btdev->dev, "STP/HCI registration failed (%d)\n", err);
 		WRITE_ONCE(btmtkbtif_active, NULL);
-		hci_unregister_dev(hdev);
+		mtk_wcn_stp_register_event_cb(BT_TASK_INDX, NULL);
 		hci_free_dev(hdev);
-		platform_set_drvdata(pdev, NULL);
+		btdev->hdev = NULL;
 		return err;
 	}
 
-	dev_info(&pdev->dev, "Bluetooth over BTIF ready as %s\n", hdev->name);
+	dev_info(btdev->dev, "Bluetooth over BTIF ready as %s\n", hdev->name);
 
 	return 0;
+}
+
+static void btmtkbtif_unregister_hci(struct btmtkbtif_data *btdev)
+{
+	struct hci_dev *hdev = btdev->hdev;
+
+	if (!hdev)
+		return;
+	hci_unregister_dev(hdev);
+	WRITE_ONCE(btmtkbtif_active, NULL);
+	mtk_wcn_stp_register_event_cb(BT_TASK_INDX, NULL);
+	hci_free_dev(hdev);
+	btdev->hdev = NULL;
+}
+
+static int btmtkbtif_wmt_notify(struct notifier_block *nb, unsigned long ready, void *data)
+{
+	struct btmtkbtif_data *btdev = container_of(nb, struct btmtkbtif_data, wmt_nb);
+
+	if (!ready)
+		btmtkbtif_unregister_hci(btdev);
+	else if (!btdev->hdev)
+		return notifier_from_errno(btmtkbtif_register_hci(btdev));
+	return NOTIFY_OK;
+}
+
+static int btmtkbtif_probe(struct platform_device *pdev)
+{
+	struct btmtkbtif_data *btdev;
+
+	btdev = devm_kzalloc(&pdev->dev, sizeof(*btdev), GFP_KERNEL);
+	if (!btdev)
+		return -ENOMEM;
+	btdev->rx_buf = devm_kzalloc(&pdev->dev, BTMTKBTIF_RX_SIZE, GFP_KERNEL);
+	if (!btdev->rx_buf)
+		return -ENOMEM;
+	mutex_init(&btdev->tx_mutex);
+	init_waitqueue_head(&btdev->rx_wait);
+	btdev->dev = &pdev->dev;
+	btdev->wmt_nb.notifier_call = btmtkbtif_wmt_notify;
+	platform_set_drvdata(pdev, btdev);
+	return wmt_btif_register_notifier(&btdev->wmt_nb);
 }
 
 static void btmtkbtif_remove(struct platform_device *pdev)
 {
 	struct btmtkbtif_data *btdev = platform_get_drvdata(pdev);
-	struct hci_dev *hdev = btdev->hdev;
 
-	WRITE_ONCE(btmtkbtif_active, NULL);
-	mtk_wcn_stp_register_event_cb(BT_TASK_INDX, NULL);
-
-	hci_unregister_dev(hdev);
-	hci_free_dev(hdev);
+	wmt_btif_unregister_notifier(&btdev->wmt_nb);
+	btmtkbtif_unregister_hci(btdev);
 	platform_set_drvdata(pdev, NULL);
-}
-
-/*
- * Hand the controller over cold.
- *
- * kexec calls device_shutdown() before starting the next kernel, and a warm
- * reboot does not power CONNSYS at all - so without this the Bluetooth function
- * keeps running with its BTIF clocks, its rings and the BGF wake line armed while
- * the next kernel probes, exactly the state that a trial kernel has to recover
- * from. Upstream platform HCI drivers do the same thing in different clothes:
- * btmtkuart powers the controller down through hdev->shutdown
- * (drivers/bluetooth/btmtkuart.c:722, wired at :889) and mt7921's PCI driver
- * simply calls its own remove path from .shutdown
- * (drivers/net/wireless/mediatek/mt76/mt7921/pci.c:720-726).
- *
- * This driver cannot unregister the HCI device here - another kernel is about to
- * start and taking the device apart under a userspace that is being killed is
- * pointless - so it does what close() does: stop the receive thread, drop the
- * readiness flag and switch the function off through WMT. That leaves the block
- * as a cold boot would find it.
- */
-static void btmtkbtif_shutdown(struct platform_device *pdev)
-{
-	struct btmtkbtif_data *btdev = platform_get_drvdata(pdev);
-	struct hci_dev *hdev = btdev->hdev;
-
-	WRITE_ONCE(btmtkbtif_active, NULL);
-	mtk_wcn_stp_register_event_cb(BT_TASK_INDX, NULL);
-
-	if (btdev->rx_thread) {
-		kthread_stop(btdev->rx_thread);
-		btdev->rx_thread = NULL;
-	}
-	btdev->bt_on = false;
-	mtk_wcn_wmt_func_off(WMTDRV_TYPE_BT);
-
-	bt_dev_info(hdev, "Bluetooth handed over off (shutdown)");
 }
 
 static const struct of_device_id btmtkbtif_of_match[] = {
@@ -608,7 +594,8 @@ MODULE_DEVICE_TABLE(of, btmtkbtif_of_match);
 static struct platform_driver btmtkbtif_driver = {
 	.probe = btmtkbtif_probe,
 	.remove = btmtkbtif_remove,
-	.shutdown = btmtkbtif_shutdown,
+	/* HCI core serializes close with setup. An idle BTIF needs no FUNC_OFF. */
+	.shutdown = btmtkbtif_remove,
 	.driver = {
 		.name = BTMTKBTIF_DEV_NAME,
 		.of_match_table = btmtkbtif_of_match,

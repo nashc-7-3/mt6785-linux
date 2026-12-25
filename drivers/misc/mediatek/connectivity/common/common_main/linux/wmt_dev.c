@@ -41,6 +41,7 @@
 #include <linux/compat.h>
 #endif
 #include <linux/ctype.h>
+#include <linux/notifier.h>
 #if WMT_CREATE_NODE_DYNAMIC
 #include <linux/device.h>
 #endif
@@ -159,6 +160,35 @@ enum wmt_init_status {
 };
 static INT32 gWmtInitStatus = WMT_INIT_NOT_START;
 static wait_queue_head_t gWmtInitWq;
+
+/* Android loads WMT after /vendor mounts. An HCI registration before
+ * STP and the BTIF transport exist can strand the initial HCI setup.
+ */
+static DEFINE_MUTEX(btif_ready_lock);
+static RAW_NOTIFIER_HEAD(btif_clients);
+static bool btif_ready;
+
+int wmt_btif_register_notifier(struct notifier_block *nb)
+{
+	int ret;
+
+	mutex_lock(&btif_ready_lock);
+	ret = raw_notifier_chain_register(&btif_clients, nb);
+	if (!ret && btif_ready)
+		nb->notifier_call(nb, 1, NULL);
+	mutex_unlock(&btif_ready_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(wmt_btif_register_notifier);
+
+void wmt_btif_unregister_notifier(struct notifier_block *nb)
+{
+	mutex_lock(&btif_ready_lock);
+	raw_notifier_chain_unregister(&btif_clients, nb);
+	mutex_unlock(&btif_ready_lock);
+}
+EXPORT_SYMBOL_GPL(wmt_btif_unregister_notifier);
+
 #ifdef CONFIG_MTK_COMBO_COMM_APO
 UINT32 always_pwr_on_flag = 1;
 #else
@@ -1758,8 +1788,14 @@ static INT32 WMT_init(VOID)
 	 * and too fragile to depend on. Doing it here makes every later entry
 	 * point (FUNC_CTRL for Wi-Fi, Bluetooth and GNSS) work on its own.
 	 */
-	if (wmt_dev_set_hif_btif())
+	if (wmt_dev_set_hif_btif()) {
 		WMT_ERR_FUNC("headless HIF registration (BTIF) failed\n");
+	} else {
+		mutex_lock(&btif_ready_lock);
+		btif_ready = true;
+		raw_notifier_call_chain(&btif_clients, 1, NULL);
+		mutex_unlock(&btif_ready_lock);
+	}
 
 	/* begonia fwport: create /dev/wmtWifi (the stock WiFi on/off trigger the
 	 * un-ported wlan adaptor would otherwise provide). Non-fatal on failure. */
@@ -1787,7 +1823,7 @@ error:
 
 	if (ret == 0) {
 		unregister_chrdev_region(devID, WMT_DEV_NUM);
-		gWmtMajor = -1;
+		gWmtMajor = WMT_DEV_MAJOR;
 	}
 
 	gWmtInitStatus = WMT_INIT_NOT_START;
@@ -1802,6 +1838,11 @@ static VOID WMT_exit(VOID)
 
 	if (gWmtInitStatus != WMT_INIT_DONE)
 		return;
+
+	mutex_lock(&btif_ready_lock);
+	btif_ready = false;
+	raw_notifier_call_chain(&btif_clients, 0, NULL);
+	mutex_unlock(&btif_ready_lock);
 
 	osal_unsleepable_lock_deinit(&g_temp_query_spinlock);
 #ifdef CONFIG_EARLYSUSPEND

@@ -443,31 +443,35 @@ uint32_t wlanDownloadEMISection(IN struct ADAPTER
 #if CFG_MTK_ANDROID_EMI
 	uint8_t __iomem *pucEmiBaseAddr = NULL;
 	uint32_t u4Offset = u4DestAddr & WIFI_EMI_ADDR_MASK;
+	struct resource *region;
 
-	if (!gConEmiPhyBaseFinal) {
-		DBGLOG(INIT, ERROR,
-		       "Consys emi memory address gConEmiPhyBaseFinal invalid\n");
+	if (!gConEmiPhyBaseFinal || u4Offset >= gConEmiSizeFinal ||
+	    u4Len > gConEmiSizeFinal - u4Offset) {
+		pr_err_ratelimited("wlan: invalid EMI section offset=%#x len=%#x size=%llu\n",
+				   u4Offset, u4Len, gConEmiSizeFinal);
 		return WLAN_STATUS_FAILURE;
 	}
 
-	request_mem_region(gConEmiPhyBaseFinal, gConEmiSizeFinal, "WIFI-EMI");
-	kalSetEmiMpuProtection(gConEmiPhyBaseFinal, false);
+	/* The reserved EMI window is shared with WMT. */
+	region = request_mem_region(gConEmiPhyBaseFinal, gConEmiSizeFinal,
+				    "WIFI-EMI");
 	pucEmiBaseAddr =
 		ioremap_nocache(gConEmiPhyBaseFinal, gConEmiSizeFinal);
-	DBGLOG_LIMITED(INIT, INFO,
-	       "EmiPhyBase:0x%llx offset:0x%x, ioremap region 0x%lX @ 0x%lX\n",
-	       (uint64_t)gConEmiPhyBaseFinal, u4Offset, gConEmiSizeFinal,
-	       pucEmiBaseAddr);
 	if (!pucEmiBaseAddr) {
 		DBGLOG(INIT, ERROR, "ioremap failed\n");
+		if (region)
+			release_mem_region(gConEmiPhyBaseFinal, gConEmiSizeFinal);
 		return WLAN_STATUS_FAILURE;
 	}
 
-	kalMemCopy((pucEmiBaseAddr + u4Offset), pucStartPtr, u4Len);
-
+	kalSetEmiMpuProtection(gConEmiPhyBaseFinal, false);
+	memcpy_toio(pucEmiBaseAddr + u4Offset, pucStartPtr, u4Len);
+	/* Complete the firmware writes before locking EMI and starting N9. */
+	wmb();
 	kalSetEmiMpuProtection(gConEmiPhyBaseFinal, true);
 	iounmap(pucEmiBaseAddr);
-	release_mem_region(gConEmiPhyBaseFinal, gConEmiSizeFinal);
+	if (region)
+		release_mem_region(gConEmiPhyBaseFinal, gConEmiSizeFinal);
 #endif /* CFG_MTK_ANDROID_EMI */
 	return WLAN_STATUS_SUCCESS;
 }
@@ -1474,28 +1478,35 @@ uint32_t wlanConfigWifiFuncStatus(IN struct ADAPTER
 	do {
 		if (kalIsCardRemoved(prAdapter->prGlueInfo) == TRUE
 		    || fgIsBusAccessFailed == TRUE) {
+			pr_err_ratelimited("wlan: bus unavailable waiting for firmware start response\n");
 			u4Status = WLAN_STATUS_FAILURE;
 		} else if (nicRxWaitResponse(prAdapter, ucPortIdx,
 					     aucBuffer, u4EventSize,
 					     &u4RxPktLength) !=
 			   WLAN_STATUS_SUCCESS) {
+			pr_err_ratelimited("wlan: no firmware start response on port %u\n",
+						   ucPortIdx);
 			u4Status = WLAN_STATUS_FAILURE;
 		} else {
 			prInitEvent = (struct INIT_WIFI_EVENT *)
 				(aucBuffer + prChipInfo->init_evt_rxd_size);
 
 			/* EID / SeqNum check */
-			if (prInitEvent->ucEID != INIT_EVENT_ID_CMD_RESULT)
+			if (prInitEvent->ucEID != INIT_EVENT_ID_CMD_RESULT ||
+			    prInitEvent->ucSeqNum != ucCmdSeqNum) {
+				pr_err_ratelimited("wlan: unexpected firmware start response (event %u, seq %u, expected seq %u)\n",
+						   prInitEvent->ucEID,
+						   prInitEvent->ucSeqNum, ucCmdSeqNum);
 				u4Status = WLAN_STATUS_FAILURE;
-			else if (prInitEvent->ucSeqNum != ucCmdSeqNum)
-				u4Status = WLAN_STATUS_FAILURE;
-			else {
+			} else {
 				prEventCmdResult =
 					(struct INIT_EVENT_CMD_RESULT *)
 					prInitEvent->aucBuffer;
 
 				/* 0 for download success */
 				if (prEventCmdResult->ucStatus != 0) {
+					pr_err_ratelimited("wlan: firmware start rejected (status %u)\n",
+							   prEventCmdResult->ucStatus);
 					DBGLOG(INIT, ERROR,
 						"Start CMD failed, status[%u]\n",
 					  prEventCmdResult->ucStatus);
@@ -2220,6 +2231,11 @@ uint32_t wlanConnacFormatDownload(IN struct ADAPTER
 
 	rDlStatus = wlanImageSectionDownloadStage(prAdapter,
 			prFwBuffer, u4FwSize, ucRegionNum, eDlIdx);
+	if (rDlStatus != WLAN_STATUS_SUCCESS) {
+		pr_err_ratelimited("wlan: FW[%u] section download failed, skipping start\n",
+				   eDlIdx);
+		goto exit;
+	}
 
 	ram_entry = wlanDetectRamEntry(&prAdapter->rVerInfo);
 

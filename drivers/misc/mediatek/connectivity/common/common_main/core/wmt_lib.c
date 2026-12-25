@@ -2277,7 +2277,7 @@ MTK_WCN_BOOL wmt_lib_hw_rst(VOID)
 
 	pSignal = &pOp->signal;
 	pOp->op.opId = WMT_OPID_HW_RST;
-	pSignal->timeoutValue = MAX_GPIO_CTRL_TIME;
+	pSignal->timeoutValue = MAX_FUNC_ON_TIME;
 
 
 	bRet = wmt_lib_put_act_op(pOp);

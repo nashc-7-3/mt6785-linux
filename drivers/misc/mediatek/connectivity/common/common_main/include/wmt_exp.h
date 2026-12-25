@@ -360,6 +360,10 @@ extern wmt_wlan_is_wifi_drv_own_cb mtk_wcn_wlan_is_wifi_drv_own;
 ********************************************************************************
 */
 /*subsystem function ctrl APIs*/
+struct notifier_block;
+int wmt_btif_register_notifier(struct notifier_block *nb);
+void wmt_btif_unregister_notifier(struct notifier_block *nb);
+
 extern MTK_WCN_BOOL mtk_wcn_wmt_assert(ENUM_WMTDRV_TYPE_T type, UINT32 reason);
 
 #ifdef MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT

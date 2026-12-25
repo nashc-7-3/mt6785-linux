@@ -4790,6 +4790,17 @@ static int32_t wlanProbe(void *pvData, void *pvDriverData)
 	struct WIFI_VAR *prWifiVar;
 	uint32_t u4Idx = 0;
 
+#if CFG_MTK_ANDROID_EMI && CFG_MTK_ANDROID_WMT && !CFG_SUPPORT_CONNINFRA
+	/* Built-in WLAN can initialize before wmt_loader sets up EMI. */
+	gConEmiPhyBaseFinal = gConEmiPhyBase;
+	gConEmiSizeFinal = gConEmiSize;
+	if (!gConEmiPhyBaseFinal || !gConEmiSizeFinal) {
+		pr_err_ratelimited("wlan: WMT EMI unavailable at probe\n");
+		return -ENODEV;
+	}
+	pr_info_once("wlan: using %llu bytes of WMT EMI\n", gConEmiSizeFinal);
+#endif
+
 #if CFG_MTK_MCIF_WIFI_SUPPORT
 	mddpNotifyWifiOnStart();
 #endif

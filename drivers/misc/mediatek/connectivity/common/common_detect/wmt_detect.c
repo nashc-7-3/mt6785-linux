@@ -359,13 +359,9 @@ static int wmt_detect_driver_init(void)
 
 		mtk_wcn_wmt_set_chipid(soc_chipid);
 		wmt_detect_set_chip_type(soc_chipid);
-		WMT_DETECT_PR_INFO("headless SET_CHIP_ID soc_chipid=0x%x type=%d\n",
+		WMT_DETECT_PR_INFO("SET_CHIP_ID soc_chipid=0x%x type=%d (deferring WMT_init to wmt_loader)\n",
 				   soc_chipid, wmt_detect_get_chip_type());
 	}
-
-	ret = mtk_wcn_common_drv_init();
-	if (ret)
-		WMT_DETECT_PR_ERR("headless DO_MODULE_INIT (common_drv_init) fail ret:%d\n", ret);
 
 	return 0;
 
