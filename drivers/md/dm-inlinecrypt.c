@@ -20,6 +20,10 @@ static const struct dm_inlinecrypt_cipher {
 		.name = "aes-xts-plain64",
 		.mode_num = BLK_ENCRYPTION_MODE_AES_256_XTS,
 	},
+	{
+		.name = "AES-256-XTS",
+		.mode_num = BLK_ENCRYPTION_MODE_AES_256_XTS,
+	},
 };
 
 /**
@@ -231,16 +235,17 @@ out:
 }
 
 static int inlinecrypt_ctr_optional(struct dm_target *ti,
-				    unsigned int argc, char **argv)
+				    unsigned int argc, char **argv,
+				    bool is_default_key,
+				    bool iv_large_sectors)
 {
 	struct inlinecrypt_ctx *ctx = ti->private;
 	struct dm_arg_set as;
 	static const struct dm_arg _args[] = {
-		{0, 4, "Invalid number of feature args"},
+		{0, 6, "Invalid number of feature args"},
 	};
 	unsigned int opt_params;
 	const char *opt_string;
-	bool iv_large_sectors = false;
 	char dummy;
 	int err;
 
@@ -285,6 +290,10 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 			}
 		} else if (!strcmp(opt_string, "iv_large_sectors")) {
 			iv_large_sectors = true;
+		} else if (is_default_key && !strcmp(opt_string, "wrappedkey_v0")) {
+			ctx->key_type = BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
+		} else if (is_default_key && !strcmp(opt_string, "set_dun")) {
+			/* dm-inlinecrypt always derives DUN from sector offset. */
 		} else {
 			ti->error = "Invalid feature arguments";
 			return -EINVAL;
@@ -301,23 +310,26 @@ static int inlinecrypt_ctr_optional(struct dm_target *ti,
 }
 
 /*
- * Construct an inlinecrypt mapping:
- * <cipher> [<key>|:<key_size>:<logon>:<key_description>] <iv_offset> <dev_path> <start>
- *
- * This syntax matches dm-crypt's, but the set of supported functionality has
- * been stripped down.
+ * Construct an inlinecrypt or Android default-key mapping:
+ * inlinecrypt / default-key v2:
+ *   <cipher> [<key>|:<key_size>:<logon>:<key_description>] <iv_offset> <dev_path> <start> [<opt>...]
+ * default-key v1:
+ *   <cipher> <key> <dev_path> <start> [<opt>...]
  */
-static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
+static int inlinecrypt_ctr_common(struct dm_target *ti, unsigned int argc,
+				  char **argv, bool is_default_key)
 {
 	struct inlinecrypt_ctx *ctx;
 	const struct dm_inlinecrypt_cipher *cipher;
 	u8 key_bytes[BLK_CRYPTO_MAX_ANY_KEY_SIZE];
 	unsigned int dun_bytes;
+	unsigned int dev_arg, start_arg, opt_arg;
+	bool iv_large_sectors = false;
 	unsigned long long tmpll;
 	char dummy;
 	int err;
 
-	if (argc < 5) {
+	if (argc < (is_default_key ? 4 : 5)) {
 		ti->error = "Not enough arguments";
 		return -EINVAL;
 	}
@@ -357,15 +369,33 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 
-	/* <iv_offset> */
-	if (sscanf(argv[2], "%llu%c", &ctx->iv_offset, &dummy) != 1) {
+	/* [<iv_offset>] <dev_path> <start> */
+	ctx->sector_size = SECTOR_SIZE;
+	if (sscanf(argv[2], "%llu%c", &ctx->iv_offset, &dummy) == 1) {
+		if (argc < 5) {
+			ti->error = "Not enough arguments";
+			err = -EINVAL;
+			goto bad;
+		}
+		dev_arg = 3;
+		start_arg = 4;
+		opt_arg = 5;
+	} else if (is_default_key) {
+		/* Android default-key v1 omits iv_offset and defaults to 4K DUNs. */
+		ctx->iv_offset = 0;
+		ctx->sector_size = 4096;
+		iv_large_sectors = true;
+		dev_arg = 2;
+		start_arg = 3;
+		opt_arg = 4;
+	} else {
 		ti->error = "Invalid iv_offset sector";
 		err = -EINVAL;
 		goto bad;
 	}
 
 	/* <dev_path> */
-	err = dm_get_device(ti, argv[3], dm_table_get_mode(ti->table),
+	err = dm_get_device(ti, argv[dev_arg], dm_table_get_mode(ti->table),
 			    &ctx->dev);
 	if (err) {
 		ti->error = "Device lookup failed";
@@ -373,7 +403,7 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	}
 
 	/* <start> */
-	if (sscanf(argv[4], "%llu%c", &tmpll, &dummy) != 1 ||
+	if (sscanf(argv[start_arg], "%llu%c", &tmpll, &dummy) != 1 ||
 	    tmpll != (sector_t)tmpll) {
 		ti->error = "Invalid start sector";
 		err = -EINVAL;
@@ -382,10 +412,11 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	ctx->start = tmpll;
 
 	/* optional arguments */
-	ctx->sector_size = SECTOR_SIZE;
 	ctx->key_type = BLK_CRYPTO_KEY_TYPE_RAW;
-	if (argc > 5) {
-		err = inlinecrypt_ctr_optional(ti, argc - 5, &argv[5]);
+	if (argc > opt_arg) {
+		err = inlinecrypt_ctr_optional(ti, argc - opt_arg,
+					       &argv[opt_arg], is_default_key,
+					       iv_large_sectors);
 		if (err)
 			goto bad;
 	}
@@ -432,7 +463,18 @@ out:
 	return err;
 }
 
-static int inlinecrypt_map(struct dm_target *ti, struct bio *bio)
+static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
+{
+	return inlinecrypt_ctr_common(ti, argc, argv, false);
+}
+
+static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
+{
+	return inlinecrypt_ctr_common(ti, argc, argv, true);
+}
+
+static int inlinecrypt_map_common(struct dm_target *ti, struct bio *bio,
+				  bool pass_crypto)
 {
 	const struct inlinecrypt_ctx *ctx = ti->private;
 	sector_t sector_in_target;
@@ -447,17 +489,24 @@ static int inlinecrypt_map(struct dm_target *ti, struct bio *bio)
 	if (bio_sectors(bio) == 0)
 		return DM_MAPIO_REMAPPED;
 
-	/*
-	 * The bio should never have an encryption context already, since
-	 * dm-inlinecrypt doesn't pass through any inline encryption
-	 * capabilities to the layer above it.
-	 */
-	if (WARN_ON_ONCE(bio_has_crypt_ctx(bio)))
-		return DM_MAPIO_KILL;
-
 	/* Map the bio's sector to the underlying device. (512-byte sectors) */
 	sector_in_target = dm_target_offset(ti, bio->bi_iter.bi_sector);
 	bio->bi_iter.bi_sector = ctx->start + sector_in_target;
+
+	/*
+	 * dm-inlinecrypt does not advertise DM_TARGET_PASSES_CRYPTO, whereas
+	 * Android's dm-default-key passes existing fscrypt bio_crypt_ctx
+	 * contexts through without replacing them with the metadata key.
+	 */
+	if (bio_has_crypt_ctx(bio)) {
+		if (!pass_crypto) {
+			WARN_ON_ONCE(1);
+			return DM_MAPIO_KILL;
+		}
+		if (__blk_crypto_submit_bio(bio))
+			return DM_MAPIO_REMAPPED;
+		return DM_MAPIO_SUBMITTED;
+	}
 	/*
 	 * If the bio doesn't have any data (e.g. if it's a DISCARD request),
 	 * there's nothing more to do.
@@ -500,6 +549,16 @@ static int inlinecrypt_map(struct dm_target *ti, struct bio *bio)
 	if (__blk_crypto_submit_bio(bio))
 		return DM_MAPIO_REMAPPED;
 	return DM_MAPIO_SUBMITTED;
+}
+
+static int inlinecrypt_map(struct dm_target *ti, struct bio *bio)
+{
+	return inlinecrypt_map_common(ti, bio, false);
+}
+
+static int default_key_map(struct dm_target *ti, struct bio *bio)
+{
+	return inlinecrypt_map_common(ti, bio, true);
 }
 
 static void inlinecrypt_status(struct dm_target *ti, status_type_t type,
@@ -612,7 +671,43 @@ static struct target_type inlinecrypt_target = {
 	.io_hints		= inlinecrypt_io_hints,
 };
 
-module_dm(inlinecrypt);
+static struct target_type default_key_target = {
+	.name			= "default-key",
+	.version		= {2, 0, 0},
+	.features		= DM_TARGET_ZONED_HM | DM_TARGET_PASSES_CRYPTO,
+	.module			= THIS_MODULE,
+	.ctr			= default_key_ctr,
+	.dtr			= inlinecrypt_dtr,
+	.map			= default_key_map,
+	.status			= inlinecrypt_status,
+	.prepare_ioctl		= inlinecrypt_prepare_ioctl,
+	.iterate_devices	= inlinecrypt_iterate_devices,
+	.report_zones		= inlinecrypt_report_zones,
+	.io_hints		= inlinecrypt_io_hints,
+};
+
+static int __init dm_inlinecrypt_init(void)
+{
+	int err;
+
+	err = dm_register_target(&inlinecrypt_target);
+	if (err)
+		return err;
+
+	err = dm_register_target(&default_key_target);
+	if (err)
+		dm_unregister_target(&inlinecrypt_target);
+
+	return err;
+}
+module_init(dm_inlinecrypt_init);
+
+static void __exit dm_inlinecrypt_exit(void)
+{
+	dm_unregister_target(&default_key_target);
+	dm_unregister_target(&inlinecrypt_target);
+}
+module_exit(dm_inlinecrypt_exit);
 
 MODULE_AUTHOR("Eric Biggers <ebiggers@google.com>");
 MODULE_AUTHOR("Linlin Zhang <linlin.zhang@oss.qualcomm.com>");

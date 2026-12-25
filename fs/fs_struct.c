@@ -200,6 +200,7 @@ static inline void validate_fs_switch(struct fs_struct *old_fs)
 struct fs_struct *switch_fs_struct(struct fs_struct *new_fs)
 {
 	struct fs_struct *fs;
+	bool still_used = false;
 
 	scoped_guard(task_lock, current) {
 		fs = current->fs;
@@ -207,14 +208,18 @@ struct fs_struct *switch_fs_struct(struct fs_struct *new_fs)
 		read_seqlock_excl(&fs->seq);
 		current->fs = new_fs;
 		current->real_fs = new_fs;
-		if (--fs->users)
+		if (--fs->users) {
+			/* Keep live root/pwd if sibling threads (e.g. Android init) share it. */
+			still_used = fs->users > 1;
 			new_fs = NULL;
-		else
+		} else {
 			new_fs = fs;
+		}
 		read_sequnlock_excl(&fs->seq);
 	}
 
-	validate_fs_switch(fs);
+	if (!still_used)
+		validate_fs_switch(fs);
 	return new_fs;
 }
 
