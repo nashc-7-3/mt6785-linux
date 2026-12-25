@@ -167,6 +167,7 @@ struct mtk_camsv {
 	struct clk *main_clk;
 	struct clk *tg_clk;
 	struct clk *gals_clk;
+	struct clk *sv_peer_clk;
 	int irq;
 
 	struct video_device vdev;
@@ -487,12 +488,20 @@ static void camsv_buf_queue(struct vb2_buffer *vb)
 static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct mtk_camsv *camsv = vb2_get_drv_priv(q);
+	struct camsv_buf *buf, *tmp;
+	struct media_pad *remote;
 	int ret;
+
+	remote = media_pad_remote_pad_unique(&camsv->subdev.entity.pads[0]);
+	if (IS_ERR(remote)) {
+		ret = PTR_ERR(remote);
+		goto err_buffers;
+	}
 
 	ret = media_pipeline_start(&camsv->subdev.entity.pads[0], &camsv->pipeline);
 	dev_info(camsv->dev, "media_pipeline_start: %d\n", ret);
 	if (ret)
-		return ret;
+		goto err_buffers;
 
 	ret = pm_runtime_resume_and_get(camsv->dev);
 	if (ret)
@@ -502,16 +511,52 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = clk_prepare_enable(camsv->main_clk);
 		dev_info(camsv->dev, "cam main clock: %d, %lu Hz\n", ret,
 			 clk_get_rate(camsv->main_clk));
+		if (ret)
+			goto err_runtime;
 	}
 	if (camsv->tg_clk) {
 		ret = clk_prepare_enable(camsv->tg_clk);
 		dev_info(camsv->dev, "cam tg clock: %d, %lu Hz\n", ret,
 			 clk_get_rate(camsv->tg_clk));
+		if (ret)
+			goto err_main_clk;
 	}
 	if (camsv->gals_clk) {
 		ret = clk_prepare_enable(camsv->gals_clk);
 		dev_info(camsv->dev, "cam gals clock: %d, %lu Hz\n", ret,
 			 clk_get_rate(camsv->gals_clk));
+		if (ret)
+			goto err_tg_clk;
+	}
+	if (camsv->sv_peer_clk) {
+		ret = clk_prepare_enable(camsv->sv_peer_clk);
+		dev_info(camsv->dev, "cam sv_peer clock: %d, %lu Hz\n", ret,
+			 clk_get_rate(camsv->sv_peer_clk));
+		if (ret)
+			goto err_gals_clk;
+	}
+
+	/*
+	 * Select the receiver route and sensor format before starting the chain so
+	 * dual-sensor boards (front/back behind SENINF) program the matching sink,
+	 * camera mux, MIPI switch position, and frame geometry.
+	 */
+	{
+		struct v4l2_subdev *seninf_sd = media_entity_to_v4l2_subdev(remote->entity);
+		struct v4l2_subdev_format sd_fmt = {
+			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+			.pad = remote->index,
+			.format = {
+				.width = camsv->cur_fmt.fmt.pix.width,
+				.height = camsv->cur_fmt.fmt.pix.height,
+				.code = MEDIA_BUS_FMT_SBGGR10_1X10,
+				.field = V4L2_FIELD_NONE,
+			},
+		};
+
+		ret = v4l2_subdev_call(seninf_sd, pad, set_fmt, NULL, &sd_fmt);
+		if (ret && ret != -ENOIOCTLCMD)
+			goto err_gals_clk;
 	}
 
 	/*
@@ -519,20 +564,9 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 	 * calls its own upstream, which is the sensor. Without this the engine is armed on an idle
 	 * bus - the rate that disp42 measured (0 frames, 0 interrupts).
 	 */
-	{
-		struct media_pad *remote =
-			media_pad_remote_pad_unique(&camsv->subdev.entity.pads[0]);
-
-		if (IS_ERR(remote)) {
-			dev_err(camsv->dev, "no remote pad: %ld\n", PTR_ERR(remote));
-		} else {
-			struct v4l2_subdev *sd =
-				media_entity_to_v4l2_subdev(remote->entity);
-
-			ret = v4l2_subdev_call(sd, video, s_stream, 1);
-			dev_info(camsv->dev, "s_stream upstream %s: %d\n", sd->name, ret);
-		}
-	}
+	ret = v4l2_subdev_call(media_entity_to_v4l2_subdev(remote->entity), video, s_stream, 1);
+	if (ret)
+		goto err_sv_peer_clk;
 
 	camsv->sequence = 0;
 	camsv->irq_count = 0;
@@ -562,8 +596,25 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	return 0;
 
+err_sv_peer_clk:
+	clk_disable_unprepare(camsv->sv_peer_clk);
+err_gals_clk:
+	clk_disable_unprepare(camsv->gals_clk);
+err_tg_clk:
+	clk_disable_unprepare(camsv->tg_clk);
+err_main_clk:
+	clk_disable_unprepare(camsv->main_clk);
+err_runtime:
+	pm_runtime_put_autosuspend(camsv->dev);
 err_pipeline:
 	media_pipeline_stop(&camsv->subdev.entity.pads[0]);
+err_buffers:
+	spin_lock_irq(&camsv->buf_lock);
+	list_for_each_entry_safe(buf, tmp, &camsv->bufs, list) {
+		list_del(&buf->list);
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_QUEUED);
+	}
+	spin_unlock_irq(&camsv->buf_lock);
 
 	return ret;
 }
@@ -584,6 +635,8 @@ static void camsv_stop_streaming(struct vb2_queue *q)
 	}
 
 	camsv_hw_stop(camsv);
+	if (camsv->sv_peer_clk)
+		clk_disable_unprepare(camsv->sv_peer_clk);
 	if (camsv->gals_clk)
 		clk_disable_unprepare(camsv->gals_clk);
 	if (camsv->tg_clk)
@@ -627,11 +680,51 @@ static const struct vb2_ops camsv_queue_ops = {
 static int camsv_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
 {
 	struct mtk_camsv *camsv = video_drvdata(file);
+	const char *label = dev_name(camsv->dev);
 
+	device_property_read_string(camsv->dev, "label", &label);
 	strscpy(cap->driver, "mtk-camsv", sizeof(cap->driver));
-	strscpy(cap->card, dev_name(camsv->dev), sizeof(cap->card));
+	strscpy(cap->card, label, sizeof(cap->card));
 	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", dev_name(camsv->dev));
 
+	return 0;
+}
+
+static int camsv_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
+{
+	struct mtk_camsv *camsv = video_drvdata(file);
+	const char *label;
+
+	if (f->index || f->pixel_format != V4L2_PIX_FMT_SRGGB10P ||
+	    device_property_read_string(camsv->dev, "label", &label))
+		return -EINVAL;
+
+	if (!strcmp(label, "RMX3085 front")) {
+		f->discrete.width = 1928;
+		f->discrete.height = 1088;
+	} else if (!strcmp(label, "RMX3085 back")) {
+		f->discrete.width = 1632;
+		f->discrete.height = 1224;
+	} else {
+		return -EINVAL;
+	}
+
+	f->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	return 0;
+}
+
+static int camsv_enum_frameintervals(struct file *file, void *priv, struct v4l2_frmivalenum *f)
+{
+	struct v4l2_frmsizeenum size = { .pixel_format = f->pixel_format };
+	int ret = camsv_enum_framesizes(file, priv, &size);
+
+	if (ret || f->index || f->width != size.discrete.width ||
+	    f->height != size.discrete.height)
+		return -EINVAL;
+
+	f->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+	f->discrete.numerator = 1;
+	f->discrete.denominator = 30;
 	return 0;
 }
 
@@ -697,6 +790,8 @@ static int camsv_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 static const struct v4l2_ioctl_ops camsv_ioctl_ops = {
 	.vidioc_querycap = camsv_querycap,
 	.vidioc_enum_fmt_vid_cap = camsv_enum_fmt,
+	.vidioc_enum_framesizes = camsv_enum_framesizes,
+	.vidioc_enum_frameintervals = camsv_enum_frameintervals,
 	.vidioc_g_fmt_vid_cap = camsv_g_fmt,
 	.vidioc_try_fmt_vid_cap = camsv_try_fmt,
 	.vidioc_s_fmt_vid_cap = camsv_s_fmt,
@@ -850,6 +945,7 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 	camsv->main_clk = devm_clk_get_optional(dev, "main");
 	camsv->tg_clk = devm_clk_get_optional(dev, "tg");
 	camsv->gals_clk = devm_clk_get_optional(dev, "gals");
+	camsv->sv_peer_clk = devm_clk_get_optional(dev, "sv_peer");
 
 	/* the engine writes a per-frame header to FRAME_WRITE_BASE: give it memory, not address 0 */
 	camsv->scratch = dmam_alloc_coherent(dev, CAMSV_SCRATCH_SIZE, &camsv->scratch_dma, GFP_KERNEL);
@@ -863,8 +959,21 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, camsv);
 
 	camsv->cur_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	camsv->cur_fmt.fmt.pix.width = CAMSV_DEF_WIDTH;
-	camsv->cur_fmt.fmt.pix.height = CAMSV_DEF_HEIGHT;
+	{
+		const char *label = NULL;
+
+		if (!device_property_read_string(dev, "label", &label) &&
+		    !strcmp(label, "RMX3085 back")) {
+			camsv->cur_fmt.fmt.pix.width = 1632;
+			camsv->cur_fmt.fmt.pix.height = 1224;
+		} else if (label && !strcmp(label, "RMX3085 front")) {
+			camsv->cur_fmt.fmt.pix.width = 1928;
+			camsv->cur_fmt.fmt.pix.height = 1088;
+		} else {
+			camsv->cur_fmt.fmt.pix.width = CAMSV_DEF_WIDTH;
+			camsv->cur_fmt.fmt.pix.height = CAMSV_DEF_HEIGHT;
+		}
+	}
 	camsv_try_fmt(NULL, NULL, &camsv->cur_fmt);
 
 	camsv->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;

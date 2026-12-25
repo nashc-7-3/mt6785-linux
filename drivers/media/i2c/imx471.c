@@ -62,6 +62,7 @@
 /* default link frequency and external clock */
 #define IMX471_LINK_FREQ_DEFAULT		200000000LL
 #define IMX471_EXT_CLK				19200000
+#define IMX471_EXT_CLK_24MHZ			24000000
 
 /* PLL */
 #define IMX471_REG_VTPXCK_DIV			CCI_REG8(0x0301)
@@ -118,6 +119,8 @@
 
 static const char * const imx471_supply_name[] = {
 	"vana",
+	"vdig",
+	"vif",
 };
 
 struct imx471_mode {
@@ -148,6 +151,7 @@ struct imx471 {
 
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx471_supply_name)];
+	unsigned int num_supplies;
 	struct clk *img_clk;
 
 	struct device *dev;
@@ -290,10 +294,11 @@ static const struct imx471_mode imx471_modes[] = {
 
 static int imx471_get_regulators(struct device *dev, struct imx471 *sensor)
 {
-	for (unsigned int i = 0; i < ARRAY_SIZE(imx471_supply_name); i++)
+	sensor->num_supplies = dev_of_node(dev) ? ARRAY_SIZE(imx471_supply_name) : 1;
+	for (unsigned int i = 0; i < sensor->num_supplies; i++)
 		sensor->supplies[i].supply = imx471_supply_name[i];
 
-	return devm_regulator_bulk_get(dev, ARRAY_SIZE(imx471_supply_name),
+	return devm_regulator_bulk_get(dev, sensor->num_supplies,
 				       sensor->supplies);
 }
 
@@ -523,8 +528,13 @@ static int imx471_power_off(struct device *dev)
 	clk_disable_unprepare(sensor->img_clk);
 	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
 
-	regulator_bulk_disable(ARRAY_SIZE(imx471_supply_name),
+	regulator_bulk_disable(sensor->num_supplies,
 			       sensor->supplies);
+
+	/* Release voltage lock on shared DVDD rail (nashc_cam_ldo1, 1.104-1.2V). */
+	if (sensor->num_supplies > 1 && sensor->supplies[1].consumer)
+		regulator_set_voltage(sensor->supplies[1].consumer,
+				      1104000, 1200000);
 
 	return 0;
 }
@@ -535,7 +545,11 @@ static int imx471_power_on(struct device *dev)
 	struct imx471 *sensor = to_imx471(sd);
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(imx471_supply_name),
+	if (sensor->num_supplies > 1 && sensor->supplies[1].consumer)
+		regulator_set_voltage(sensor->supplies[1].consumer,
+				      1104000, 1104000);
+
+	ret = regulator_bulk_enable(sensor->num_supplies,
 				    sensor->supplies);
 	if (ret < 0) {
 		dev_err(dev, "failed to enable regulators: %d\n", ret);
@@ -544,7 +558,7 @@ static int imx471_power_on(struct device *dev)
 
 	ret = clk_prepare_enable(sensor->img_clk);
 	if (ret < 0) {
-		regulator_bulk_disable(ARRAY_SIZE(imx471_supply_name),
+		regulator_bulk_disable(sensor->num_supplies,
 				       sensor->supplies);
 		dev_err(dev, "failed to enable imaging clock: %d\n", ret);
 		return ret;
@@ -591,6 +605,23 @@ static int imx471_enable_stream(struct v4l2_subdev *sd,
 	if (ret) {
 		dev_err(sensor->dev, "failed to set mode: %d\n", ret);
 		goto error_powerdown;
+	}
+
+	if (clk_get_rate(sensor->img_clk) == IMX471_EXT_CLK_24MHZ) {
+		/*
+		 * Match RMX3085 imx471_mipi_raw2_20730 24 MHz clock/pre-dividers
+		 * (0x3c7e = 0x01, 6 MHz PLL PFD via pre-div 4) while keeping the
+		 * mainline 1164 MHz VT and 792 MHz OP PLL rates.
+		 */
+		cci_write(sensor->regmap, IMX471_REG_EXCK_FREQ, 0x1800, &ret);
+		cci_write(sensor->regmap, CCI_REG8(0x3c7e), 0x01, &ret);
+		cci_write(sensor->regmap, IMX471_REG_PREPLLCK_VT_DIV, 4, &ret);
+		cci_write(sensor->regmap, IMX471_REG_PLL_VT_MPY, 194, &ret);
+		cci_write(sensor->regmap, CCI_REG8(0x030d), 4, &ret);
+		cci_write(sensor->regmap, CCI_REG8(0x030f), 132, &ret);
+		if (ret)
+			goto error_powerdown;
+		dev_info(sensor->dev, "imx471 streaming: 24 MHz PLL applied\n");
 	}
 
 	ret = cci_write(sensor->regmap, IMX471_REG_DPGA_USE_GLOBAL_GAIN, 1,
@@ -774,7 +805,8 @@ static int imx471_check_hwcfg(struct imx471 *sensor)
 		return dev_err_probe(sensor->dev, PTR_ERR(clk),
 				     "can't get clock frequency\n");
 
-	if (clk_get_rate(clk) != IMX471_EXT_CLK)
+	if (clk_get_rate(clk) != IMX471_EXT_CLK &&
+	    clk_get_rate(clk) != IMX471_EXT_CLK_24MHZ)
 		return dev_err_probe(sensor->dev, -EINVAL,
 				     "external clock %lu is not supported\n",
 				     clk_get_rate(clk));
@@ -939,9 +971,16 @@ static const struct acpi_device_id imx471_acpi_ids[] __maybe_unused = {
 };
 MODULE_DEVICE_TABLE(acpi, imx471_acpi_ids);
 
+static const struct of_device_id imx471_of_match[] = {
+	{ .compatible = "sony,imx471" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, imx471_of_match);
+
 static struct i2c_driver imx471_i2c_driver = {
 	.driver = {
 		.name = "imx471",
+		.of_match_table = imx471_of_match,
 		.acpi_match_table = ACPI_PTR(imx471_acpi_ids),
 		.pm = pm_sleep_ptr(&imx471_pm_ops),
 	},

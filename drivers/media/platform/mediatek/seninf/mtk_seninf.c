@@ -60,8 +60,9 @@
 #define SENINF_CSI2_INT_STATUS		0x0A14
 #define SENINF_CSI2_LNRD_FSM		0x0A2C
 #define SENINF_CSI2_FRAME_LINE_NUM	0x0A30
-/* Pads: 0, 1 and 3 are sensors, 2 is the source towards the capture engines. */
+/* Pads: 0, 1 and 3 are sensors; 2 and 4 are sources towards CAMSV1 and CAMSV2. */
 #define MTK_SENINF_PAD_SOURCE		2
+#define MTK_SENINF_PAD_SOURCE2		4
 
 #define SENINF_MUX_IRQ_STATUS		0x0D18
 #define SENINF_MUX_SIZE			0x0D30
@@ -130,14 +131,14 @@ module_param(mipi_sel_force, int, 0644);
  * switch at that sensor's level - the one combination no trial has run yet. On by default here because
  * the question it answers (is any sensor on this port alive?) blocks everything else.
  */
-static bool probe_sensors = true;
+static bool probe_sensors;
 module_param(probe_sensors, bool, 0644);
 MODULE_PARM_DESC(probe_sensors,
 		 "if a stream sees no packet after 500 ms, start the other sensor on this receiver once");
 
-static int cam_mux = 2;	/* measured: cam mux 2 feeds camsv1 at 0x1a050000 (comb45) */
+static int cam_mux = -1;	/* -1 = auto (2 for CAMSV1, 3 for CAMSV2) */
 module_param(cam_mux, int, 0644);
-MODULE_PARM_DESC(cam_mux, "camera mux (0..10) whose source is set to this receiver's seninf mux; read at every stream on");
+MODULE_PARM_DESC(cam_mux, "camera mux (0..10) override, or -1 for automatic per source pad");
 
 static bool scan_ports = true;
 module_param(scan_ports, bool, 0644);
@@ -213,9 +214,13 @@ struct mtk_seninf {
 	struct dentry *debugfs;
 
 	struct v4l2_subdev sd;
-	/* pads 0, 1 and 3 are sensors, pad 2 is the source towards CAMSV */
-	struct media_pad pads[4];
+	/* pads 0, 1 and 3 are sensors, pads 2 and 4 are sources towards CAMSV1/2 */
+	struct media_pad pads[5];
 	struct mtk_cam_core *cam;
+	struct mutex stream_lock;
+	bool streaming;
+	unsigned int active_sink_pad;
+	int active_cam_mux;
 };
 
 /*
@@ -228,22 +233,35 @@ static unsigned int mtk_seninf_pads(const struct mtk_seninf *seninf)
 	return seninf->sd.entity.num_pads;
 }
 
-/* A sink pad that exists and is a sensor (never the source pad 2), or ERR. */
+/* A sink pad that exists and is a sensor (never a source pad), or ERR. */
 static struct media_pad *mtk_seninf_sink_pad(struct mtk_seninf *seninf, unsigned int pad)
 {
-	if (pad >= mtk_seninf_pads(seninf) || pad == MTK_SENINF_PAD_SOURCE) {
-		dev_err(seninf->dev, "pad %u is not a sensor pad (this kernel has %u pads, source is %u)\n",
-			pad, mtk_seninf_pads(seninf), MTK_SENINF_PAD_SOURCE);
+	if (pad >= mtk_seninf_pads(seninf) || pad == MTK_SENINF_PAD_SOURCE ||
+	    pad == MTK_SENINF_PAD_SOURCE2) {
+		dev_err(seninf->dev, "pad %u is not a sensor pad (this kernel has %u pads)\n",
+			pad, mtk_seninf_pads(seninf));
 		return ERR_PTR(-EINVAL);
 	}
 
 	return media_pad_remote_pad_unique(&seninf->sd.entity.pads[pad]);
 }
 
-/* The upstream pad of this stream: the sink pad the parameter names, or the first one. */
+/* The upstream pad of this stream: module param override, or active route sink pad. */
 static struct media_pad *mtk_seninf_upstream(struct mtk_seninf *seninf)
 {
-	return mtk_seninf_sink_pad(seninf, sensor_pad < 0 ? 0 : sensor_pad);
+	return mtk_seninf_sink_pad(seninf,
+				   sensor_pad >= 0 ? sensor_pad : seninf->active_sink_pad);
+}
+
+static int mtk_seninf_subdev_call_fmt(struct v4l2_subdev *src, bool set,
+				      struct v4l2_subdev_format *fmt)
+{
+	if (src->active_state)
+		return set ? v4l2_subdev_call_state_active(src, pad, set_fmt, fmt) :
+			     v4l2_subdev_call_state_active(src, pad, get_fmt, fmt);
+
+	return set ? v4l2_subdev_call(src, pad, set_fmt, NULL, fmt) :
+		     v4l2_subdev_call(src, pad, get_fmt, NULL, fmt);
 }
 
 static int mtk_seninf_runtime_resume(struct device *dev)
@@ -541,7 +559,7 @@ MODULE_PARM_DESC(rx_index,
  */
 static void mtk_seninf_pin_state(struct mtk_seninf *seninf, const char *when)
 {
-	static const unsigned int pins[] = { 21, 22, 118, 124, 125, 195 };
+	static const unsigned int pins[] = { 72, 117, 119, 122, 196, 197 };
 	unsigned int i;
 
 	if (!seninf->pio) {
@@ -556,11 +574,11 @@ static void mtk_seninf_pin_state(struct mtk_seninf *seninf, const char *when)
 		u32 dir = readl(seninf->pio + 0x000 + bank);
 		u32 dout = readl(seninf->pio + 0x100 + bank);
 		u32 din = readl(seninf->pio + 0x200 + bank);
-		u32 mode = readl(seninf->pio + 0x300 + bank);
+		u32 mode = readl(seninf->pio + 0x300 + (p / 8) * 0x10);
 
 		dev_info(seninf->dev,
 			 "CAMGATES %s pin %u: mode %u %s dout %u din %u\n", when, p,
-			 (mode >> (bit * 4)) & 0xf,
+			 (mode >> ((p % 8) * 4)) & 0xf,
 			 ((dir >> bit) & 1) ? "in" : "out",
 			 (dout >> bit) & 1, (din >> bit) & 1);
 	}
@@ -841,7 +859,14 @@ static void mtk_seninf_late_counters(struct work_struct *work)
 	 *     sensor's sequence does not drive it at all. If the level this driver set isolates the
 	 *     IMX355, the packet counter moves when it is flipped.
 	 */
-	if (!readl(seninf_inst(seninf) + SENINF_CSI2_PACKET_CNT)) {
+	/*
+	 * Still nothing after half a second. Only re-assert/flip the MIPI switch when
+	 * probe_sensors is enabled; otherwise leave the live stream and its switch undisturbed
+	 * because SENINF_CSI2_PACKET_CNT (0x0adc) can read 0 even while CAMSV receives frames
+	 * and SENINF_CSI2_IRQ_STATUS (0x0ac8) reports 0x04002324.
+	 */
+	if (probe_sensors && !readl(seninf_inst(seninf) + SENINF_CSI2_PACKET_CNT) &&
+	    !(readl(seninf_inst(seninf) + SENINF_CSI2_IRQ_STATUS) & 0x3ffu)) {
 		void __iomem *in = seninf_inst(seninf);
 		u32 top = mtk_seninf_top_offset(seninf->cur_port);
 		u32 mask = readl(in + 0x0a00);
@@ -938,6 +963,7 @@ static unsigned int mtk_seninf_lanes(struct mtk_seninf *seninf)
 static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
+	struct media_pad *remote;
 	int port = clamp(csi_port, 0, 2);
 	unsigned int seninf_idx = csi_ports[port].seninf_index;
 	unsigned int phy_idx = csi_ports[port].phy_index;
@@ -955,6 +981,11 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 	int ret;
 
 	if (!enable) {
+		mutex_lock(&seninf->stream_lock);
+		if (!seninf->streaming) {
+			mutex_unlock(&seninf->stream_lock);
+			return 0;
+		}
 		/* Stop the upstream first, then the receiver, the reverse of the start order. */
 		{
 			struct media_pad *remote = mtk_seninf_upstream(seninf);
@@ -968,33 +999,31 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 			}
 		}
 
-		cancel_delayed_work_sync(&seninf->late_counters);
-		writel(0, inst + SENINF_CSI2_EN);
-		if (scan_ports) {
-			unsigned int i;
+		ret = 0;
+		goto stop_receiver;
+	}
 
-			for (i = 0; i < ARRAY_SIZE(csi_ports); i++)
-				if (seninf->phy[csi_ports[i].phy_index] &&
-				    csi_ports[i].phy_index != phy_idx)
-					phy_power_off(seninf->phy[csi_ports[i].phy_index]);
-		}
-		if (seninf->phy[phy_idx])
-			phy_power_off(seninf->phy[phy_idx]);
-		pm_runtime_put_autosuspend(seninf->dev);
-		dev_info(seninf->dev, "stream off: packet cnt %u, err cnt %u\n",
-			 readl(seninf->base + SENINF_CSI2_PACKET_CNT));
-		return 0;
+	mutex_lock(&seninf->stream_lock);
+	if (seninf->streaming) {
+		mutex_unlock(&seninf->stream_lock);
+		return -EBUSY;
+	}
+
+	remote = mtk_seninf_upstream(seninf);
+	if (IS_ERR(remote)) {
+		mutex_unlock(&seninf->stream_lock);
+		return PTR_ERR(remote);
 	}
 
 	/*
-	 * The receiver has to stay powered and clocked for as long as the stream runs: without this
-	 * reference its runtime PM suspends it seconds into streaming - the phone measured exactly
-	 * that (`cam_seninf` enable 0, `top_seninf0` off, the device "suspended" 3 s into a stream) -
-	 * and every write and read below lands in a dead window.
+	 * The receiver has to stay powered and clocked for as long as the stream runs.
+	 * Runtime PM suspends it seconds into streaming without this reference.
 	 */
 	ret = pm_runtime_resume_and_get(seninf->dev);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&seninf->stream_lock);
 		return ret;
+	}
 
 	/*
 	 * The TOP block read-only, named by the ChromeOS mt8183 map
@@ -1071,7 +1100,7 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 
 		{
 			void __iomem *cmux = seninf->base + 0x400;
-			unsigned int n = clamp(cam_mux, 0, 10);
+			unsigned int n = clamp(cam_mux >= 0 ? cam_mux : seninf->active_cam_mux, 0, 10);
 			void __iomem *sel = cmux + 4 * (n / 4);
 			unsigned int sh = 8 * (n % 4);
 
@@ -1102,8 +1131,8 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 				writel(readl(cmux + 0x100 + 0x10 * n) & ~0x3u, cmux + 0x100 + 0x10 * n);
 				if (!IS_ERR(remote)) {
 					f.pad = remote->index;
-					if (!v4l2_subdev_call_state_active(media_entity_to_v4l2_subdev(remote->entity),
-									  pad, get_fmt, &f))
+					if (!mtk_seninf_subdev_call_fmt(media_entity_to_v4l2_subdev(remote->entity),
+									false, &f))
 						writel(f.format.width | f.format.height << 16,
 						       cmux + 0x104 + 0x10 * n);
 				}
@@ -1346,35 +1375,6 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		 readl(seninf->base + 0x0d00));
 
 	/*
-	 * The receiver is programmed; now the sensor that feeds it has to transmit. Each entity in
-	 * the chain starts the one upstream of it, so the cascade stops at the sensor.
-	 */
-	{
-		struct media_pad *remote = mtk_seninf_upstream(seninf);
-		int src_ret;
-
-		if (IS_ERR(remote)) {
-			dev_info(seninf->dev, "no upstream sensor on the sink pad: %ld\n",
-				 PTR_ERR(remote));
-		} else {
-			struct v4l2_subdev *src =
-				media_entity_to_v4l2_subdev(remote->entity);
-
-			src_ret = v4l2_subdev_call(src, video, s_stream, 1);
-			dev_info(seninf->dev, "s_stream upstream %s: %d\n", src->name,
-				 src_ret);
-		}
-	}
-
-	/*
-	 * The reference taken at the top of this function is held until s_stream(0): releasing it here
-	 * is what let the device autosuspend 100 ms into a live stream, and it left the put at stop
-	 * without a matching get (the "Runtime PM usage count underflow" the phone logged).
-	 */
-	dev_info(seninf->dev, "stream on holds the receiver: pm usage %d\n",
-		 pm_runtime_active(seninf->dev));
-
-	/*
 	 * The switch position belongs to the sensor that is streaming: the state is read from that
 	 * sensor's own node (`mipi-sel-level`, 0 for the MAIN2 side, 1 for the SUB side) and then
 	 * driven before the sensor is started, with the value logged.
@@ -1394,26 +1394,147 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 				level = mipi_sel_force;
 
 			gpiod_set_value_cansleep(seninf->mipi_sel, level);
+			usleep_range(1000, 2000);
 			dev_info(seninf->dev, "mipi switch: %s -> %u, reads %d\n",
 				 src->name, level,
 				 gpiod_get_value_cansleep(seninf->mipi_sel));
 		}
 	}
 
+	/*
+	 * The receiver is programmed; now the sensor that feeds it has to transmit. Each entity in
+	 * the chain starts the one upstream of it, so the cascade stops at the sensor.
+	 */
+	writel(~0U, inst + SENINF_CSI2_IRQ_STATUS);
+	ret = v4l2_subdev_call(media_entity_to_v4l2_subdev(remote->entity), video, s_stream, 1);
+	if (ret)
+		goto stop_receiver;
+
+	/* Re-latch lane enables and top route once the sensor is transmitting. */
+	writel(readl(inst + SENINF_CSI2_EN), inst + SENINF_CSI2_EN);
+	{
+		u32 top_off = mtk_seninf_top_offset(port);
+
+		writel((readl(seninf->base + top_off) & ~0x2u) | 0x1u,
+		       seninf->base + top_off);
+	}
+
+	/*
+	 * The reference taken at the top of this function is held until s_stream(0): releasing it here
+	 * is what let the device autosuspend 100 ms into a live stream, and it left the put at stop
+	 * without a matching get (the "Runtime PM usage count underflow" the phone logged).
+	 */
+	dev_info(seninf->dev, "stream on holds the receiver: pm usage %d\n",
+		 pm_runtime_active(seninf->dev));
+
 	/* And once more half a second later, when the sensor has really been transmitting. */
+	seninf->streaming = true;
 	schedule_delayed_work(&seninf->late_counters, msecs_to_jiffies(500));
+	mutex_unlock(&seninf->stream_lock);
 
 	return 0;
+
+stop_receiver:
+	cancel_delayed_work_sync(&seninf->late_counters);
+	seninf->streaming = false;
+	writel(0, inst + SENINF_CSI2_EN);
+	if (scan_ports) {
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(csi_ports); i++)
+			if (seninf->phy[csi_ports[i].phy_index] &&
+			    csi_ports[i].phy_index != phy_idx)
+				phy_power_off(seninf->phy[csi_ports[i].phy_index]);
+	}
+	if (seninf->phy[phy_idx])
+		phy_power_off(seninf->phy[phy_idx]);
+	pm_runtime_put_autosuspend(seninf->dev);
+	dev_info(seninf->dev, "stream off: packet cnt %u\n",
+		 readl(inst + SENINF_CSI2_PACKET_CNT));
+	mutex_unlock(&seninf->stream_lock);
+	return ret;
 }
 
 static int mtk_seninf_get_fmt(struct v4l2_subdev *sd,
 			      struct v4l2_subdev_state *state,
 			      struct v4l2_subdev_format *fmt)
 {
+	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
+	struct media_pad *remote;
+
+	if (fmt->pad == MTK_SENINF_PAD_SOURCE)
+		remote = mtk_seninf_sink_pad(seninf, 0);
+	else if (fmt->pad == MTK_SENINF_PAD_SOURCE2)
+		remote = mtk_seninf_sink_pad(seninf, 1);
+	else
+		remote = mtk_seninf_upstream(seninf);
+
+	if (!IS_ERR(remote)) {
+		struct v4l2_subdev_format src_fmt = {
+			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+			.pad = remote->index,
+		};
+
+		if (!mtk_seninf_subdev_call_fmt(media_entity_to_v4l2_subdev(remote->entity),
+						false, &src_fmt)) {
+			fmt->format = src_fmt.format;
+			return 0;
+		}
+	}
+
 	fmt->format.code = MEDIA_BUS_FMT_SBGGR10_1X10;
 	fmt->format.width = 1920;
 	fmt->format.height = 1080;
 	fmt->format.field = V4L2_FIELD_NONE;
+
+	return 0;
+}
+
+static int mtk_seninf_set_fmt(struct v4l2_subdev *sd,
+			      struct v4l2_subdev_state *state,
+			      struct v4l2_subdev_format *fmt)
+{
+	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
+	struct media_pad *remote;
+	unsigned int sink_pad;
+	int mux;
+
+	if (fmt->pad == MTK_SENINF_PAD_SOURCE) {
+		sink_pad = 0;
+		mux = 2;
+	} else if (fmt->pad == MTK_SENINF_PAD_SOURCE2) {
+		sink_pad = 1;
+		mux = 3;
+	} else {
+		sink_pad = fmt->pad;
+		mux = (sink_pad == 1) ? 3 : 2;
+	}
+
+	mutex_lock(&seninf->stream_lock);
+	if (seninf->streaming) {
+		mutex_unlock(&seninf->stream_lock);
+		return -EBUSY;
+	}
+	seninf->active_sink_pad = sink_pad;
+	seninf->active_cam_mux = mux;
+	mutex_unlock(&seninf->stream_lock);
+
+	remote = mtk_seninf_sink_pad(seninf, sink_pad);
+	if (!IS_ERR(remote)) {
+		struct v4l2_subdev_format src_fmt = {
+			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+			.pad = remote->index,
+			.format = fmt->format,
+		};
+
+		if (!mtk_seninf_subdev_call_fmt(media_entity_to_v4l2_subdev(remote->entity),
+						true, &src_fmt))
+			fmt->format = src_fmt.format;
+	}
+
+	dev_info(seninf->dev, "route source pad %u -> sink pad %u (cam_mux %d) %ux%u code 0x%x\n",
+		 fmt->pad, sink_pad, mux, fmt->format.width, fmt->format.height,
+		 fmt->format.code);
 
 	return 0;
 }
@@ -1424,6 +1545,7 @@ static const struct v4l2_subdev_video_ops mtk_seninf_video_ops = {
 
 static const struct v4l2_subdev_pad_ops mtk_seninf_pad_ops = {
 	.get_fmt = mtk_seninf_get_fmt,
+	.set_fmt = mtk_seninf_set_fmt,
 };
 
 static const struct v4l2_subdev_ops mtk_seninf_subdev_ops = {
@@ -1489,10 +1611,10 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 		static const char * const names[] = { "csi-rx0", "csi-rx1", "csi-rx2" };
 		struct phy *p = devm_phy_optional_get(dev, names[i]);
 
-		if (IS_ERR(p)) {
-			ret = PTR_ERR(p);
-			continue;
-		}
+		if (IS_ERR(p))
+			return dev_err_probe(dev, PTR_ERR(p),
+					     "failed to get CSI-2 RX phy %s\n",
+					     names[i]);
 		seninf->phy[i] = p;
 	}
 
@@ -1501,12 +1623,12 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 		dev_info(dev, "port %u -> %s (receiver %u)\n", i,
 			 seninf->phy[i] ? dev_name(&seninf->phy[i]->dev) : "no phy",
 			 csi_ports[i].seninf_index + 1);
-	if (IS_ERR(seninf->phy))
-		return dev_err_probe(dev, PTR_ERR(seninf->phy),
-				     "failed to get the CSI-2 RX phy\n");
 
 	platform_set_drvdata(pdev, seninf);
 	seninf_sweep = seninf;
+	mutex_init(&seninf->stream_lock);
+	seninf->active_sink_pad = 0;
+	seninf->active_cam_mux = 2;
 	INIT_DELAYED_WORK(&seninf->late_counters, mtk_seninf_late_counters);
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
@@ -1531,7 +1653,8 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 	seninf->pads[1].flags = MEDIA_PAD_FL_SINK;
 	seninf->pads[2].flags = MEDIA_PAD_FL_SOURCE;
 	seninf->pads[3].flags = MEDIA_PAD_FL_SINK;
-	ret = media_entity_pads_init(&seninf->sd.entity, 4, seninf->pads);
+	seninf->pads[4].flags = MEDIA_PAD_FL_SOURCE;
+	ret = media_entity_pads_init(&seninf->sd.entity, 5, seninf->pads);
 	if (ret)
 		goto err_debugfs;
 

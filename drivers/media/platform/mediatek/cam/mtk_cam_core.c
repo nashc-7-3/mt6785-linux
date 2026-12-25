@@ -117,6 +117,32 @@ static struct device_node *cam_pad_remote_of(struct device_node *np, unsigned in
  * Make every link whose two ends are registered by now, skipping the ones already there. Called
  * from each .bound(), so the last arrival completes the graph whatever the bind order is.
  */
+static int cam_pad_remote_port_reg(struct device_node *np, unsigned int pad)
+{
+	struct device_node *port, *ep, *rport;
+	u32 reg = 0;
+	int ret;
+
+	port = of_graph_get_port_by_id(np, pad);
+	if (!port)
+		return -ENOENT;
+
+	ep = of_get_child_by_name(port, "endpoint");
+	of_node_put(port);
+	if (!ep)
+		return -ENOENT;
+
+	rport = of_graph_get_remote_port(ep);
+	of_node_put(ep);
+	if (!rport)
+		return -ENOENT;
+
+	ret = of_property_read_u32(rport, "reg", &reg);
+	of_node_put(rport);
+
+	return ret ? ret : (int)reg;
+}
+
 static void mtk_cam_core_make_links(struct mtk_cam_core *cam)
 {
 	unsigned int i;
@@ -150,9 +176,14 @@ static void mtk_cam_core_make_links(struct mtk_cam_core *cam)
 				of_node_put(remote_np);
 				continue;
 			}
-			src_pad = media_entity_get_fwnode_pad(&src->entity,
-							      of_fwnode_handle(remote_np_cache),
-							      MEDIA_PAD_FL_SOURCE);
+			src_pad = cam_pad_remote_port_reg(sd->dev->of_node, p);
+			if (src_pad < 0 || src_pad >= (int)src->entity.num_pads ||
+			    !(src->entity.pads[src_pad].flags & MEDIA_PAD_FL_SOURCE)) {
+				src_pad = media_entity_get_fwnode_pad(&src->entity,
+								      of_fwnode_handle(remote_np_cache),
+								      MEDIA_PAD_FL_SOURCE);
+			}
+			of_node_put(remote_np);
 			if (src_pad < 0)
 				src_pad = 0;
 
@@ -198,7 +229,7 @@ static int mtk_cam_core_bound(struct v4l2_async_notifier *notifier,
 	for (i = 0; i < cam->n_entities; i++) {
 		if (!strncmp(cam->entities[i].sd->name, "1a040000", 8))
 			seninf = cam->entities[i].sd;
-		if (!strncmp(cam->entities[i].sd->name, "1a050000", 8))
+		if (!strncmp(cam->entities[i].sd->name, "1a05", 4))
 			camsv = cam->entities[i].sd;
 	}
 
@@ -223,8 +254,10 @@ static const struct v4l2_async_notifier_operations mtk_cam_core_nf_ops = {
 
 static const struct of_device_id mtk_cam_core_async_matches[] = {
 	{ .compatible = "sony,imx355" },
+	{ .compatible = "sony,imx471" },
 	{ .compatible = "ovti,ov13b10" },
 	{ .compatible = "ovti,ov64b40" },
+	{ .compatible = "ovti,ov8856" },
 	{ .compatible = "mediatek,mt6785-seninf" },
 	{ .compatible = "mediatek,mt6785-camsv" },
 	{ /* sentinel */ }

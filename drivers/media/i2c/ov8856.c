@@ -21,6 +21,7 @@
 
 #define OV8856_SCLK			144000000ULL
 #define OV8856_XVCLK_19_2		19200000
+#define OV8856_XVCLK_24			24000000
 #define OV8856_DATA_LANES		4
 #define OV8856_RGB_DEPTH		10
 
@@ -1422,6 +1423,7 @@ struct ov8856 {
 	struct v4l2_ctrl_handler ctrl_handler;
 
 	struct clk		*xvclk;
+	u32			xvclk_rate;
 	struct gpio_desc	*reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(ov8856_supply_names)];
 
@@ -2012,11 +2014,60 @@ static int ov8856_start_streaming(struct ov8856 *ov8856)
 		return ret;
 	}
 
+	if (ov8856->xvclk_rate == OV8856_XVCLK_24) {
+		/*
+		 * The upstream tables set PLL1/PLL2 multipliers to 0x4b (75) for
+		 * 19.2 MHz XVCLK (VCO 1440 MHz). Scale to 0x3c (60) for 24 MHz.
+		 */
+		ret = ov8856_write_reg(ov8856, 0x0302,
+				       OV8856_REG_VALUE_08BIT, 0x3c);
+		if (!ret)
+			ret = ov8856_write_reg(ov8856, 0x030d,
+					       OV8856_REG_VALUE_08BIT, 0x3c);
+		if (ret) {
+			dev_err(ov8856->dev, "failed to scale PLLs for 24 MHz\n");
+			return ret;
+		}
+	}
+
 	reg_list = &ov8856->cur_mode->reg_list;
 	ret = ov8856_write_reg_list(ov8856, reg_list);
 	if (ret) {
 		dev_err(ov8856->dev, "failed to set mode");
 		return ret;
+	}
+
+	if (ov8856->xvclk_rate == OV8856_XVCLK_24) {
+		/*
+		 * Mode tables for RMX3085 start with software reset (0x0103=0x01),
+		 * which wipes PLL2 (0x030d) written above. Re-apply 24 MHz PLL values
+		 * after the mode list so both PLL1 and PLL2 target 1440 MHz VCO.
+		 * RMX3085 1632x1224 / 3264x2448 modes use 0x4837=0x16 (720 Mbps/lane),
+		 * which requires 0x0303=0x01 (matching ov8856_mipi_raw2_20730).
+		 */
+		u32 mipi_div = (ov8856->cur_mode->width == 1632 ||
+				ov8856->cur_mode->width == 3264 ||
+				link_freq_index != 1) ? 0x01 : 0x03;
+
+		usleep_range(5000, 6000);
+		ret = ov8856_write_reg(ov8856, 0x0302,
+				       OV8856_REG_VALUE_08BIT, 0x3c);
+		if (!ret)
+			ret = ov8856_write_reg(ov8856, 0x0303,
+					       OV8856_REG_VALUE_08BIT, mipi_div);
+		if (!ret)
+			ret = ov8856_write_reg(ov8856, 0x030b,
+					       OV8856_REG_VALUE_08BIT, 0x02);
+		if (!ret)
+			ret = ov8856_write_reg(ov8856, 0x030d,
+					       OV8856_REG_VALUE_08BIT, 0x3c);
+		if (!ret)
+			ret = ov8856_write_reg(ov8856, 0x031e,
+					       OV8856_REG_VALUE_08BIT, 0x0c);
+		if (ret) {
+			dev_err(ov8856->dev, "failed to restore 24 MHz PLLs after mode\n");
+			return ret;
+		}
 	}
 
 	reg_list = &bayer_offset_configs[ov8856->cur_mbus_index];
@@ -2035,6 +2086,22 @@ static int ov8856_start_streaming(struct ov8856 *ov8856)
 	if (ret) {
 		dev_err(ov8856->dev, "failed to set stream");
 		return ret;
+	}
+
+	{
+		u32 r0100 = 0, r0302 = 0, r0303 = 0, r030d = 0;
+		u32 r3018 = 0, r4800 = 0, r4837 = 0;
+
+		ov8856_read_reg(ov8856, 0x0100, OV8856_REG_VALUE_08BIT, &r0100);
+		ov8856_read_reg(ov8856, 0x0302, OV8856_REG_VALUE_08BIT, &r0302);
+		ov8856_read_reg(ov8856, 0x0303, OV8856_REG_VALUE_08BIT, &r0303);
+		ov8856_read_reg(ov8856, 0x030d, OV8856_REG_VALUE_08BIT, &r030d);
+		ov8856_read_reg(ov8856, 0x3018, OV8856_REG_VALUE_08BIT, &r3018);
+		ov8856_read_reg(ov8856, 0x4800, OV8856_REG_VALUE_08BIT, &r4800);
+		ov8856_read_reg(ov8856, 0x4837, OV8856_REG_VALUE_08BIT, &r4837);
+		dev_info(ov8856->dev,
+			 "ov8856 streaming: 0100=%02x 0302=%02x 0303=%02x 030d=%02x 3018=%02x 4800=%02x 4837=%02x\n",
+			 r0100, r0302, r0303, r030d, r3018, r4800, r4837);
 	}
 
 	return 0;
@@ -2093,6 +2160,10 @@ static int ov8856_power_on(struct device *dev)
 		usleep_range(1000, 2000);
 	}
 
+	if (ov8856->supplies[2].consumer)
+		regulator_set_voltage(ov8856->supplies[2].consumer,
+				      1200000, 1200000);
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(ov8856_supply_names),
 				    ov8856->supplies);
 	if (ret < 0) {
@@ -2120,6 +2191,10 @@ static int ov8856_power_off(struct device *dev)
 	gpiod_set_value_cansleep(ov8856->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(ov8856_supply_names),
 			       ov8856->supplies);
+	/* Release voltage lock on shared DVDD rail (nashc_cam_ldo1, 1.104-1.2V). */
+	if (ov8856->supplies[2].consumer)
+		regulator_set_voltage(ov8856->supplies[2].consumer,
+				      1104000, 1200000);
 	clk_disable_unprepare(ov8856->xvclk);
 
 	return 0;
@@ -2283,7 +2358,8 @@ static int ov8856_get_hwcfg(struct ov8856 *ov8856)
 				     "could not get xvclk clock\n");
 
 	xvclk_rate = clk_get_rate(ov8856->xvclk);
-	if (xvclk_rate != OV8856_XVCLK_19_2)
+	ov8856->xvclk_rate = xvclk_rate;
+	if (xvclk_rate != OV8856_XVCLK_19_2 && xvclk_rate != OV8856_XVCLK_24)
 		dev_warn(dev, "external clock rate %u is unsupported",
 			 xvclk_rate);
 
@@ -2400,6 +2476,20 @@ static int ov8856_probe(struct i2c_client *client)
 			dev_err(ov8856->dev, "failed to find sensor: %d", ret);
 			goto probe_power_off;
 		}
+	} else {
+		ret = ov8856_power_on(ov8856->dev);
+		if (ret) {
+			dev_err(ov8856->dev, "failed to power on for probe\n");
+			return ret;
+		}
+
+		ret = ov8856_identify_module(ov8856);
+		ov8856_power_off(ov8856->dev);
+		if (ret)
+			return dev_err_probe(ov8856->dev, ret,
+					     "failed to identify sensor\n");
+		dev_info(ov8856->dev, "OV8856 identified (xvclk %u Hz)\n",
+			 ov8856->xvclk_rate);
 	}
 
 	mutex_init(&ov8856->mutex);
