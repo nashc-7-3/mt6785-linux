@@ -706,6 +706,16 @@ config SND_SOC_AW88261
 	  boost converter can be adjusted smartly according to
 	  the input amplitude.
 
+config SND_SOC_AW88264
+	tristate "Awinic AW88264 speaker amplifier for Realme 8"
+	depends on I2C && GPIOLIB
+	select REGMAP_I2C
+	select CRC32
+	select FW_LOADER
+	help
+	  Playback with the RMX3085 F.12 48 kHz speaker profile. The
+	  amplifier stays in reset when the profile cannot be verified.
+
 config SND_SOC_AW88081
 	tristate "Soc Audio for awinic aw88081/aw88083"
 	depends on I2C

@@ -261,6 +261,42 @@ static void zcd_disable(struct mt6359_priv *priv)
 	regmap_write(priv->regmap, MT6359_ZCD_CON0, 0x0000);
 }
 
+static void zcd_enable(struct mt6359_priv *priv, bool enable, int device)
+{
+	if (enable) {
+		switch (device) {
+		case DEVICE_RCV:
+			regmap_update_bits(priv->regmap,
+					   MT6359_AUDDEC_ANA_CON11,
+					   0x7, 0x2);
+			break;
+		case DEVICE_LO:
+			regmap_update_bits(priv->regmap,
+					   MT6359_AUDDEC_ANA_CON11,
+					   0x7, 0x0);
+			break;
+		case DEVICE_HP:
+		default:
+			regmap_update_bits(priv->regmap,
+					   MT6359_AUDDEC_ANA_CON11,
+					   0x7, 0x1);
+			break;
+		}
+		regmap_update_bits(priv->regmap, MT6359_ZCD_CON0,
+				   0x1 << 6, 0x0 << 6);
+		regmap_update_bits(priv->regmap, MT6359_ZCD_CON0,
+				   0x3 << 4, 0x0 << 4);
+		regmap_update_bits(priv->regmap, MT6359_ZCD_CON0,
+				   0x7 << 1, 0x5 << 1);
+		regmap_update_bits(priv->regmap, MT6359_ZCD_CON0,
+				   0x1 << 0, 0x1 << 0);
+	} else {
+		regmap_update_bits(priv->regmap, MT6359_AUDDEC_ANA_CON11,
+				   0x7, 0x4);
+		zcd_disable(priv);
+	}
+}
+
 static void hp_main_output_ramp(struct mt6359_priv *priv, bool up)
 {
 	int i, stage;
@@ -1056,8 +1092,8 @@ static int mt_hp_event(struct snd_soc_dapm_widget *w,
 	unsigned int mux = snd_soc_dapm_kcontrol_get_value(w->kcontrols[0]);
 	int device = DEVICE_HP;
 
-	dev_dbg(priv->dev, "%s(), event 0x%x, dev_counter[DEV_HP] %d, mux %u\n",
-		__func__, event, priv->dev_counter[device], mux);
+	dev_info(priv->dev, "%s(), event 0x%x, dev_counter[DEV_HP] %d, mux %u\n",
+		 __func__, event, priv->dev_counter[device], mux);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
@@ -1084,11 +1120,16 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mt6359_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 
-	dev_dbg(priv->dev, "%s(), event 0x%x, mux %u\n",
-		__func__, event, snd_soc_dapm_kcontrol_get_value(w->kcontrols[0]));
+	dev_info(priv->dev, "%s(), event 0x%x, mux %u, hs_gain 0x%x\n",
+		 __func__, event,
+		 snd_soc_dapm_kcontrol_get_value(w->kcontrols[0]),
+		 priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL]);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		/* Enable AUD_ZCD for receiver path */
+		zcd_enable(priv, true, DEVICE_RCV);
+
 		/* Disable handset short-circuit protection */
 		regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON6, 0x0010);
 
@@ -1129,6 +1170,72 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 		regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON9, 0x0001);
 		/* Switch HS MUX to audio DAC */
 		regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON6, 0x009b);
+		{
+			unsigned int con0 = 0, con6 = 0, con9 = 0, con10 = 0;
+			unsigned int con11 = 0, con12 = 0, con13 = 0, con14 = 0;
+			unsigned int zcd0 = 0, zcd3 = 0, mode2 = 0, mode3 = 0;
+			unsigned int ckpdn = 0, atop = 0, uldl = 0, dlsrc = 0;
+			unsigned int ncp = 0, dcxo = 0, enc23 = 0;
+
+			regmap_read(priv->regmap, MT6359_AUDDEC_ANA_CON0, &con0);
+			regmap_read(priv->regmap, MT6359_AUDDEC_ANA_CON6, &con6);
+			regmap_read(priv->regmap, MT6359_AUDDEC_ANA_CON9, &con9);
+			regmap_read(priv->regmap, MT6359_AUDDEC_ANA_CON10, &con10);
+			regmap_read(priv->regmap, MT6359_AUDDEC_ANA_CON11, &con11);
+			regmap_read(priv->regmap, MT6359_AUDDEC_ANA_CON12, &con12);
+			regmap_read(priv->regmap, MT6359_AUDDEC_ANA_CON13, &con13);
+			regmap_read(priv->regmap, MT6359_AUDDEC_ANA_CON14, &con14);
+			regmap_read(priv->regmap, MT6359_ZCD_CON0, &zcd0);
+			regmap_read(priv->regmap, MT6359_ZCD_CON3, &zcd3);
+			regmap_read(priv->regmap, MT6359_GPIO_MODE2, &mode2);
+			regmap_read(priv->regmap, MT6359_GPIO_MODE3, &mode3);
+			regmap_read(priv->regmap, MT6359_AUD_TOP_CKPDN_CON0, &ckpdn);
+			regmap_read(priv->regmap, MT6359_AUDIO_TOP_CON0, &atop);
+			regmap_read(priv->regmap, MT6359_AFE_UL_DL_CON0, &uldl);
+			regmap_read(priv->regmap, MT6359_AFE_DL_SRC2_CON0_L, &dlsrc);
+			regmap_read(priv->regmap, MT6359_AFE_NCP_CFG0, &ncp);
+			regmap_read(priv->regmap, MT6359_DCXO_CW12, &dcxo);
+			regmap_read(priv->regmap, MT6359_AUDENC_ANA_CON23, &enc23);
+			dev_info(priv->dev,
+				 "%s() ana: con0=0x%x con6=0x%x con9=0x%x con10=0x%x con11=0x%x con12=0x%x con13=0x%x con14=0x%x zcd0=0x%x zcd3=0x%x\n",
+				 __func__, con0, con6, con9, con10, con11,
+				 con12, con13, con14, zcd0, zcd3);
+			unsigned int af0 = 0, af2 = 0, ana2 = 0;
+			unsigned int digc = 0, digc1 = 0, pad = 0;
+			unsigned int dir0 = 0, sgen = 0;
+			unsigned int mcfg0 = 0, rx0 = 0, rx1 = 0, rx2 = 0, rx3 = 0;
+			unsigned int mon0 = 0, mon1 = 0, mon4 = 0, fmon = 0;
+
+			regmap_read(priv->regmap, MT6359_AFUNC_AUD_CON0, &af0);
+			regmap_read(priv->regmap, MT6359_AFUNC_AUD_CON2, &af2);
+			regmap_read(priv->regmap, MT6359_AUDDEC_ANA_CON2, &ana2);
+			regmap_read(priv->regmap, MT6359_AUDIO_DIG_CFG, &digc);
+			regmap_read(priv->regmap, MT6359_AUDIO_DIG_CFG1, &digc1);
+			regmap_read(priv->regmap, MT6359_AFE_AUD_PAD_TOP, &pad);
+			regmap_read(priv->regmap, MT6359_GPIO_DIR0, &dir0);
+			regmap_read(priv->regmap, MT6359_AFE_SGEN_CFG0, &sgen);
+			regmap_read(priv->regmap, MT6359_AFE_ADDA_MTKAIF_CFG0, &mcfg0);
+			regmap_read(priv->regmap, MT6359_AFE_ADDA_MTKAIF_RX_CFG0, &rx0);
+			regmap_read(priv->regmap, MT6359_AFE_ADDA_MTKAIF_RX_CFG1, &rx1);
+			regmap_read(priv->regmap, MT6359_AFE_ADDA_MTKAIF_RX_CFG2, &rx2);
+			regmap_read(priv->regmap, MT6359_AFE_ADDA_MTKAIF_RX_CFG3, &rx3);
+			regmap_read(priv->regmap, MT6359_AFE_ADDA_MTKAIF_MON0, &mon0);
+			regmap_read(priv->regmap, MT6359_AFE_ADDA_MTKAIF_MON1, &mon1);
+			regmap_read(priv->regmap, MT6359_AFE_ADDA_MTKAIF_MON4, &mon4);
+			regmap_read(priv->regmap, MT6359_AFE_ADDA_MTKAIF_FIFO_LOG_MON1, &fmon);
+			dev_info(priv->dev,
+				 "%s() dig: ckpdn=0x%x atop=0x%x uldl=0x%x dlsrc=0x%x ncp=0x%x dcxo=0x%x enc23=0x%x mode2=0x%x mode3=0x%x\n",
+				 __func__, ckpdn, atop, uldl, dlsrc, ncp, dcxo,
+				 enc23, mode2, mode3);
+			dev_info(priv->dev,
+				 "%s() ext: af0=0x%x af2=0x%x ana2=0x%x digc=0x%x digc1=0x%x pad=0x%x dir0=0x%x sgen=0x%x\n",
+				 __func__, af0, af2, ana2, digc, digc1, pad,
+				 dir0, sgen);
+			dev_info(priv->dev,
+				 "%s() mtk: cfg0=0x%x rx=0x%x/0x%x/0x%x/0x%x mon0=0x%x mon1=0x%x mon4=0x%x fmon=0x%x\n",
+				 __func__, mcfg0, rx0, rx1, rx2, rx3, mon0,
+				 mon1, mon4, fmon);
+		}
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
 		/* HS mux to open */
@@ -1153,6 +1260,9 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 		/* Disable HS driver bias circuits */
 		regmap_update_bits(priv->regmap, MT6359_AUDDEC_ANA_CON6,
 				   RG_AUDHSPWRUP_IBIAS_VAUDP32_MASK_SFT, 0x0);
+
+		/* Disable AUD_ZCD */
+		zcd_enable(priv, false, DEVICE_RCV);
 		break;
 	default:
 		break;
@@ -2696,7 +2806,7 @@ static int mt6359_codec_dai_startup(struct snd_pcm_substream *substream,
 	struct snd_soc_component *cmpnt = dai->component;
 	struct mt6359_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 
-	dev_dbg(priv->dev, "%s stream %d\n", __func__, substream->stream);
+	dev_info(priv->dev, "%s stream %d\n", __func__, substream->stream);
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		mt6359_set_playback_gpio(priv);
 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
@@ -2711,7 +2821,7 @@ static void mt6359_codec_dai_shutdown(struct snd_pcm_substream *substream,
 	struct snd_soc_component *cmpnt = dai->component;
 	struct mt6359_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 
-	dev_dbg(priv->dev, "%s stream %d\n", __func__, substream->stream);
+	dev_info(priv->dev, "%s stream %d\n", __func__, substream->stream);
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		mt6359_reset_playback_gpio(priv);
 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
@@ -2851,6 +2961,10 @@ static int mt6359_codec_probe(struct snd_soc_component *cmpnt)
 	struct mt6359_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 
 	snd_soc_component_init_regmap(cmpnt, priv->regmap);
+
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL] = DL_GAIN_0DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR] = DL_GAIN_0DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL] = DL_GAIN_0DB;
 
 	return mt6359_codec_init_reg(cmpnt);
 }

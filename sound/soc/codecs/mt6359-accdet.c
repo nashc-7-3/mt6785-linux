@@ -1032,6 +1032,9 @@ static int mt6359_accdet_probe(struct platform_device *pdev)
 	mt6359_accdet_init(priv);
 
 	mt6359_accdet_jack_report(priv);
+	dev_info(&pdev->dev, "mt6359-accdet probed: irq=%d eint0=%d eint1=%d caps=0x%x\n",
+		 priv->accdet_irq, priv->accdet_eint0, priv->accdet_eint1,
+		 priv->caps);
 
 	return 0;
 
@@ -1042,9 +1045,16 @@ err_accdet_wq:
 	return ret;
 }
 
+static const struct of_device_id mt6359_accdet_of_match[] = {
+	{ .compatible = "mediatek,mt6359-accdet" },
+	{},
+};
+MODULE_DEVICE_TABLE(of, mt6359_accdet_of_match);
+
 static struct platform_driver mt6359_accdet_driver = {
 	.driver = {
 		.name = "pmic-codec-accdet",
+		.of_match_table = mt6359_accdet_of_match,
 	},
 	.probe = mt6359_accdet_probe,
 };
