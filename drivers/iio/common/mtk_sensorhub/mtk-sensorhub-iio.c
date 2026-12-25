@@ -20,10 +20,10 @@
  */
 #include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
-#include <linux/iio/triggered_buffer.h>
-#include <linux/iio/trigger_consumer.h>
+#include <linux/iio/kfifo_buf.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/timekeeping.h>
 #include <linux/unaligned.h>
 
 #include "mtk-sensorhub.h"
@@ -35,7 +35,7 @@
 struct mtk_sh_iio {
 	struct mtk_sh_sensor *sensor;	/* rate_hz is kept here, so it is not const */
 	struct mtk_sh *sh;
-	struct iio_chan_spec chans[MTK_SH_MAX_CHANNELS];
+	struct iio_chan_spec chans[MTK_SH_MAX_CHANNELS + 1];
 };
 
 static const char * const mtk_sh_axis_name[MTK_SH_MAX_CHANNELS] = {
@@ -77,7 +77,7 @@ static int mtk_sh_write_raw(struct iio_dev *indio_dev,
 
 	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
 		return -EINVAL;
-	if (val <= 0)
+	if (val <= 0 || val > 1000 || val2)
 		return -EINVAL;
 
 	/* the hub takes a period in milliseconds, the way SET_DELAY carries it */
@@ -85,8 +85,11 @@ static int mtk_sh_write_raw(struct iio_dev *indio_dev,
 	if (!delay_ms)
 		delay_ms = 1;
 
-	priv->sensor->rate_hz = val;
-	return mtk_sh_set_delay(sh, priv->sensor->type, delay_ms);
+	int ret = mtk_sh_set_delay(sh, priv->sensor->type, delay_ms);
+
+	if (!ret)
+		priv->sensor->rate_hz = val;
+	return ret;
 }
 
 static const struct iio_info mtk_sh_info = {
@@ -109,10 +112,11 @@ static int mtk_sh_buffer_preenable(struct iio_dev *indio_dev)
 	if (ret)
 		return ret;
 
-	return mtk_sh_set_delay(priv->sh, priv->sensor->type,
-				DIV_ROUND_CLOSEST_ULL(1000000000ULL,
-						      (u64)priv->sensor->rate_hz
-						      * 1000000ULL));
+	ret = mtk_sh_set_delay(priv->sh, priv->sensor->type,
+			       DIV_ROUND_CLOSEST(1000U, priv->sensor->rate_hz));
+	if (ret)
+		mtk_sh_activate(priv->sh, priv->sensor->type, false);
+	return ret;
 }
 
 static int mtk_sh_buffer_postdisable(struct iio_dev *indio_dev)
@@ -182,12 +186,14 @@ static int mtk_sh_build_channels(struct mtk_sh_iio *priv, unsigned int *n)
 		}
 	}
 
-	*n = chans;
+	priv->chans[chans] = (struct iio_chan_spec)IIO_CHAN_SOFT_TIMESTAMP(chans);
+	*n = chans + 1;
 	return 0;
 }
 
 int mtk_sh_iio_register(struct mtk_sh *sh)
 {
+	static const unsigned long xyz_scan[] = { GENMASK(2, 0), 0 };
 	unsigned int i;
 	int ret;
 
@@ -217,9 +223,11 @@ int mtk_sh_iio_register(struct mtk_sh *sh)
 
 		indio->name = name;
 		indio->info = &mtk_sh_info;
-		indio->modes = INDIO_BUFFER_TRIGGERED;
+		indio->modes = INDIO_BUFFER_SOFTWARE;
 		indio->channels = priv->chans;
 		indio->num_channels = nchans;
+		if (nchans == MTK_SH_MAX_CHANNELS + 1)
+			indio->available_scan_masks = xyz_scan;
 
 		/*
 		 * No trigger of its own: the frames come from the SCP, and the
@@ -227,8 +235,7 @@ int mtk_sh_iio_register(struct mtk_sh *sh)
 		 * does the same from the EC's data path,
 		 * cros_ec_sensors_core.c:200-208).
 		 */
-		ret = devm_iio_triggered_buffer_setup(sh->dev, indio, NULL, NULL,
-						      &mtk_sh_buffer_ops);
+		ret = devm_iio_kfifo_buffer_setup(sh->dev, indio, &mtk_sh_buffer_ops);
 		if (ret)
 			return ret;
 
@@ -254,7 +261,7 @@ void mtk_sh_iio_push(struct mtk_sh *sh, const struct mtk_sh_frame *frame)
 
 	for (i = 0; i < sh->num_sensors; i++) {
 		struct mtk_sh_sensor *sensor = &sh->sensors[i];
-		s32 sample[MTK_SH_MAX_CHANNELS] = { 0 };
+		s32 sample[6] __aligned(8) = { 0 };
 		size_t words, w;
 
 		if (sensor->type != frame->type || !sensor->indio)
@@ -271,7 +278,7 @@ void mtk_sh_iio_push(struct mtk_sh *sh, const struct mtk_sh_frame *frame)
 			sample[0] = sample[0] ? 0 : 1;
 
 		iio_push_to_buffers_with_timestamp(sensor->indio, sample,
-						   frame->timestamp);
+						   ktime_get_boottime_ns());
 		return;
 	}
 }

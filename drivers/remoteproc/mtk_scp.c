@@ -743,7 +743,9 @@ static int mt6785_scp_before_load(struct mtk_scp *scp)
 	if (ret)
 		return ret;
 
-	mt6785_scp_mpu_probe(scp);
+	/* Program EMI MPU permissions for the staged SCP window. */
+	if (scp->lk_phys && scp->lk_size >= 3 * SZ_1M)
+		mt6785_scp_mpu_probe(scp);
 
 	/*
 	 * The SCP's bus protection, around the bring-up this driver performs itself:
@@ -1390,6 +1392,7 @@ static int scp_start(struct rproc *rproc)
 	struct mtk_scp *scp = rproc->priv;
 	struct device *dev = scp->dev;
 	struct scp_run *run = &scp->run;
+	bool copy_probe = scp->lk_phys == MT6785_LK_REGION_PHYS;
 	int ret;
 
 	ret = clk_enable(scp->clk);
@@ -1470,9 +1473,12 @@ static int scp_start(struct rproc *rproc)
 	mt6785_scp_slp_prot_clear(scp);
 
 	/* the loader's place is taken by the copy probe (NOTE 32), see its comment */
-	mt6785_scp_dram_probe(scp);
+	if (copy_probe)
+		mt6785_scp_dram_probe(scp);
 
 	scp->data->scp_reset_deassert(scp);
+	if (!copy_probe)
+		goto wait_ready;
 
 	/*
 	 * Two reads right after the release, before the core can have gone to sleep: the
@@ -1527,6 +1533,7 @@ static int scp_start(struct rproc *rproc)
 	 * SCP_A_TO_HOST, counted in the interrupt handler.
 	 */
 
+wait_ready:
 	ret = wait_event_interruptible_timeout(
 					run->wq,
 					run->signaled,
@@ -1534,6 +1541,12 @@ static int scp_start(struct rproc *rproc)
 
 	if (ret == 0) {
 		dev_err(dev, "wait SCP initialization timeout!\n");
+		ret = -ETIME;
+		if (!copy_probe) {
+			mt6785_scp_state(scp, "at timeout");
+			mt6785_scp_log_wdt_sleep(scp, "at timeout");
+			goto stop;
+		}
 
 		/*
 		 * The post-mortem is the first access to the block since the release, and it goes
@@ -2262,11 +2275,17 @@ static int scp_add_single_core(struct platform_device *pdev,
 
 	scp = scp_rproc_init(pdev, scp_cluster, of_device_get_match_data(dev), -1);
 
-	mt6785_scp_map_windows(pdev, scp);
-	mt6785_scp_probe_lk_images(scp);
-
 	if (IS_ERR(scp))
 		return PTR_ERR(scp);
+
+	if (scp->data->scp_mtk_image) {
+		mt6785_scp_map_windows(pdev, scp);
+		if (!scp->lk_base) {
+			scp_free(scp);
+			return dev_err_probe(dev, -ENODEV, "no SCP firmware staging region\n");
+		}
+		mt6785_scp_probe_lk_images(scp);
+	}
 
 	if (scp->data->scp_maybe_preloaded) {
 		/*
@@ -3195,9 +3214,7 @@ static int mt6785_scp_subsys_reset(struct mtk_scp *scp)
 	 * scp_awake.c:268-283): writing it is possible from here, clearing it is the secure world's
 	 * privilege, and leaving it asserted holds the whole block unreadable from the AP.
 	 */
-	ret = mt6785_infracfg_reset(scp, "sleep protect", MT6785_INFRACFG_SLP_PROT_SET,
-				    MT6785_INFRACFG_SLP_PROT_STAT,
-				    MT6785_SCP_TO_INFRA_BIT | MT6785_SCP_TO_AUDIO_BIT);
+	ret = mt6785_scp_slp_prot_set(scp);
 	if (ret)
 		return ret;
 
@@ -3227,33 +3244,50 @@ static int mt6785_scp_subsys_reset(struct mtk_scp *scp)
  */
 static int mt6785_scp_slp_prot_set(struct mtk_scp *scp)
 {
-	return mt6785_infracfg_reset(scp, "sleep protect",
-				      MT6785_INFRACFG_SLP_PROT_SET,
-				      MT6785_INFRACFG_SLP_PROT_STAT,
-				      MT6785_SCP_TO_INFRA_BIT |
-				      MT6785_SCP_TO_AUDIO_BIT);
+	struct regmap *infracfg = mt6785_infracfg(scp);
+	const u32 bits = MT6785_SCP_TO_INFRA_BIT | MT6785_SCP_TO_AUDIO_BIT;
+	u32 val;
+	int ret;
+
+	if (IS_ERR(infracfg))
+		return PTR_ERR(infracfg);
+
+	regmap_write(infracfg, MT6785_INFRACFG_SLP_PROT_SET, bits);
+	/* regmap writes are posted on this bus: the status read below must see this one first */
+	wmb();
+
+	ret = regmap_read_poll_timeout(infracfg, MT6785_INFRACFG_SLP_PROT_STAT, val,
+				       (val & bits) == bits, 10,
+				       MT6785_SCP_SYS_RESET_TIMEOUT_US);
+	if (ret)
+		dev_err(scp->dev, "sleep protect: timeout (status %#x)\n", val);
+	else
+		dev_info(scp->dev, "sleep protect: status %#x = %#x (acknowledged)\n",
+			 MT6785_INFRACFG_SLP_PROT_STAT, val);
+
+	return ret;
 }
 
 /* "disable sleep protection" once the images are in place (vendor scp_awake.c:285-296) */
 static int mt6785_scp_slp_prot_clear(struct mtk_scp *scp)
 {
 	struct regmap *infracfg = mt6785_infracfg(scp);
-	u32 val;
+	const u32 bits = MT6785_SCP_TO_INFRA_BIT | MT6785_SCP_TO_AUDIO_BIT;
+	u32 val, en;
 
 	if (IS_ERR(infracfg))
 		return PTR_ERR(infracfg);
 
-	regmap_read(infracfg, MT6785_INFRACFG_SLP_PROT_SET, &val);
-	regmap_write(infracfg, MT6785_INFRACFG_SLP_PROT_SET,
-		     val & ~(MT6785_SCP_TO_INFRA_BIT | MT6785_SCP_TO_AUDIO_BIT));
+	regmap_write(infracfg, MT6785_INFRACFG_SLP_PROT_CLR, bits);
 	/* the protection must be gone before the core is released */
 	wmb();
 
-	if (regmap_read(infracfg, MT6785_INFRACFG_SLP_PROT_SET, &val))
-		return 0;
-	dev_info(scp->dev, "sleep protect released: %#x = %#x (bits %#x must be 0)\n",
-		 MT6785_INFRACFG_SLP_PROT_SET, val,
-		 MT6785_SCP_TO_INFRA_BIT | MT6785_SCP_TO_AUDIO_BIT);
+	regmap_read_poll_timeout(infracfg, MT6785_INFRACFG_SLP_PROT_STAT, val,
+				 !(val & bits), 10,
+				 MT6785_SCP_SYS_RESET_TIMEOUT_US);
+	if (!regmap_read(infracfg, MT6785_INFRACFG_SLP_PROT_EN, &en))
+		dev_info(scp->dev, "sleep protect released: en=%#x sta1=%#x\n",
+			 en, val);
 
 	return 0;
 }
@@ -3478,20 +3512,44 @@ static void mt6785_scp_scan_text(struct mtk_scp *scp)
 /* the named windows this SoC's bring-up uses beyond sram and cfg */
 static void mt6785_scp_map_windows(struct platform_device *pdev, struct mtk_scp *scp)
 {
+	struct device *dev = &pdev->dev;
+	struct device_node *node;
+	struct reserved_mem *rmem;
 	struct resource *res;
+	phys_addr_t base;
+	size_t size;
+	int index;
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "l1c");
 	if (res)
 		scp->l1c_base = devm_ioremap_resource(&pdev->dev, res);
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "lk-images");
-	if (!res)
+	if (res) {
+		base = res->start;
+		size = resource_size(res);
+	} else {
+		index = of_property_match_string(dev->of_node, "memory-region-names",
+						 "firmware");
+		if (index < 0)
+			return;
+		node = of_parse_phandle(dev->of_node, "memory-region", index);
+		if (!node)
+			return;
+		rmem = of_reserved_mem_lookup(node);
+		of_node_put(node);
+		if (!rmem)
+			return;
+		base = rmem->base;
+		size = rmem->size;
+	}
+	if (size < 3 * SZ_1M || base > U32_MAX || size - 1 > U32_MAX - base)
 		return;
-	scp->lk_base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	scp->lk_base = devm_ioremap(dev, base, size);
 	if (!scp->lk_base)
 		return;
-	scp->lk_phys = res->start;
-	scp->lk_size = resource_size(res);
+	scp->lk_phys = base;
+	scp->lk_size = size;
 }
 
 static void mt6785_scp_probe_lk_images(struct mtk_scp *scp)
@@ -3760,6 +3818,8 @@ static void mt6785_scp_mpu_probe(struct mtk_scp *scp)
 {
 	struct arm_smccc_res res;
 	const u32 lk_apc[2] = { MT6785_EMIMPU_SCP_APC0, MT6785_EMIMPU_SCP_APC1 };
+	u32 start = scp->lk_phys ? (u32)scp->lk_phys : MT6785_EMIMPU_SCP_START;
+	u32 end = scp->lk_phys ? (u32)(scp->lk_phys + scp->lk_size - 1) : MT6785_EMIMPU_SCP_END;
 	u32 sa, ea, apc[2];
 	int g;
 
@@ -3778,28 +3838,28 @@ static void mt6785_scp_mpu_probe(struct mtk_scp *scp)
 		apc[g] = res.a0;
 	}
 
-	dev_info(scp->dev, "EMI MPU region %u now: raw start %#x end %#x apc0 %#x apc1 %#x (LK's: %#x %#x, apc0 %#x apc1 %#x)\n",
+	dev_info(scp->dev, "EMI MPU region %u now: raw start %#x end %#x apc0 %#x apc1 %#x (target: %#x %#x, apc0 %#x apc1 %#x)\n",
 		 MT6785_EMIMPU_SCP_REGION, sa, ea, apc[0], apc[1],
-		 MT6785_EMIMPU_SCP_START >> MT6785_EMIMPU_ALIGN_BITS,
-		 MT6785_EMIMPU_SCP_END >> MT6785_EMIMPU_ALIGN_BITS,
+		 start >> MT6785_EMIMPU_ALIGN_BITS,
+		 end >> MT6785_EMIMPU_ALIGN_BITS,
 		 lk_apc[0], lk_apc[1]);
 	dev_info(scp->dev, "EMI MPU region %u: d0 %u, d3 %u, d8 %u, d9 %u, d10 %u (0 = allowed, 5 = forbidden)\n",
 		 MT6785_EMIMPU_SCP_REGION, (apc[0] >> 0) & 0x7, (apc[0] >> 9) & 0x7,
 		 (apc[1] >> 0) & 0x7, (apc[1] >> 3) & 0x7, (apc[1] >> 6) & 0x7);
 
 	if (apc[0] == lk_apc[0] && apc[1] == lk_apc[1] &&
-	    sa == (MT6785_EMIMPU_SCP_START >> MT6785_EMIMPU_ALIGN_BITS) &&
-	    ea == (MT6785_EMIMPU_SCP_END >> MT6785_EMIMPU_ALIGN_BITS))
-		dev_info(scp->dev, "EMI MPU region %u still holds LK's own words: the SCP's domain is allowed\n",
+	    sa == (start >> MT6785_EMIMPU_ALIGN_BITS) &&
+	    ea == (end >> MT6785_EMIMPU_ALIGN_BITS))
+		dev_info(scp->dev, "EMI MPU region %u already matches target window: the SCP's domain is allowed\n",
 			 MT6785_EMIMPU_SCP_REGION);
 
 	/* put the reference back: one call per domain group, group 1 first, as the vendor does */
 	for (g = ARRAY_SIZE(apc) - 1; g >= 0; g--) {
 		arm_smccc_smc(MT6785_EMIMPU_CONTROL, MT6785_EMIMPU_SET,
 			      (MT6785_EMIMPU_SCP_REGION << 24) |
-			      (MT6785_EMIMPU_SCP_START >> MT6785_EMIMPU_ALIGN_BITS),
+			      (start >> MT6785_EMIMPU_ALIGN_BITS),
 			      (g << 24) |
-			      (MT6785_EMIMPU_SCP_END >> MT6785_EMIMPU_ALIGN_BITS),
+			      (end >> MT6785_EMIMPU_ALIGN_BITS),
 			      lk_apc[g], 0, 0, 0, &res);
 		dev_info(scp->dev, "EMI MPU set region %u group %d to %#x: returned %ld\n",
 			 MT6785_EMIMPU_SCP_REGION, g, lk_apc[g], (long)res.a0);
